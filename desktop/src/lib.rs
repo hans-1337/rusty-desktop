@@ -13,6 +13,7 @@
 //! - `modules.rs`: which parts can be replaced by other programs
 //! - `system/`: sound, network, battery, background apps
 //! - `cosmic.rs`: tells the window manager about our settings
+//! - `touch.rs`: lets a finger do what the mouse does
 //! - `wayland.rs`: puts drawings on the screen, reads the keyboard
 
 pub mod apps;
@@ -27,5 +28,6 @@ pub mod modules;
 pub mod panels;
 pub mod system;
 pub mod theme;
+pub mod touch;
 pub mod ui;
 pub mod wayland;

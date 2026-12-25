@@ -115,6 +115,17 @@ impl State {
             } else {
                 None
             };
+
+            // The event loop checks if the child is still running, but it sleeps while
+            // nothing happens. Then nobody would notice that the child is gone.
+            if self.common.kiosk_child.is_some() {
+                let pause = Duration::from_millis(200);
+                let timer = Timer::from_duration(pause);
+                let wake_up = move |_, _: &mut (), _: &mut State| TimeoutAction::ToDuration(pause);
+                if let Err(err) = self.common.event_loop_handle.insert_source(timer, wake_up) {
+                    warn!(?err, "Failed to watch the kiosk child");
+                }
+            }
         });
     }
 }

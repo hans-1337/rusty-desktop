@@ -87,11 +87,15 @@ pub struct Memory {
     pressed_at: (f32, f32),
     /// The mouse moved far enough since then to carry the control along.
     dragging: bool,
+    /// The controls that move with a finger. Sliders only do that sideways.
+    movable: Vec<(u64, Sideways)>,
     /// The text field that is in use.
     pub focus: Option<u64>,
     /// The position in the text of that field, counted in characters.
     cursor: usize,
     scrolls: HashMap<u64, Scroll>,
+    /// The area that was scrolled last.
+    last_scroll: Option<u64>,
     /// Scrolled since the last run, and whether a wheel did it.
     scrolled: (f32, bool),
     /// What is left of it for `Ui::scrolled_steps`.
@@ -111,6 +115,8 @@ pub struct Memory {
     pub height: f32,
 }
 
+type Sideways = bool;
+
 /// Where a scroll area is.
 #[derive(Clone, Copy, Default)]
 struct Scroll {
@@ -119,6 +125,8 @@ struct Scroll {
     target: f32,
     /// How high the content is.
     height: f32,
+    /// Pixels per second, after a finger let go.
+    speed: f32,
 }
 
 /// How far one step of a mouse wheel goes, in pixels.
@@ -130,10 +138,22 @@ impl Scroll {
         let end = (self.height - area_height).max(0.0);
         self.position = self.position.clamp(0.0, end);
         self.target = self.target.clamp(0.0, end);
+        if self.position == 0.0 || self.position == end {
+            self.speed = 0.0;
+        }
     }
 
     /// Gets closer to the target, fast at first. Tells whether it is still on the way.
     fn advance(&mut self, seconds: f32) -> bool {
+        if self.speed != 0.0 {
+            self.position += self.speed * seconds;
+            self.target = self.position;
+            self.speed *= (-seconds / 0.33).exp();
+            if self.speed.abs() < 20.0 {
+                self.speed = 0.0;
+            }
+            return self.speed != 0.0;
+        }
         self.position += (self.target - self.position) * (1.0 - (-seconds / 0.045).exp());
         if (self.target - self.position).abs() < 0.5 {
             self.position = self.target;
@@ -167,6 +187,31 @@ impl Memory {
 
     pub fn scroll_to_top(&mut self) {
         self.scrolls.clear();
+    }
+
+    // For the touchscreen, see `touch.rs`.
+
+    /// Whether the control below the finger moves with it. Otherwise, the page
+    /// scrolls.
+    pub fn carries(&self, sideways: bool) -> bool {
+        let control = self.at_mouse();
+        (self.movable.iter()).any(|(id, only)| Some(*id) == control && (sideways || !only))
+    }
+
+    /// Goes on with this speed for a moment, in pixels per second.
+    pub fn keep_scrolling(&mut self, speed: f32) {
+        let last = self.last_scroll.and_then(|id| self.scrolls.get_mut(&id));
+        if let Some(scroll) = last.filter(|_| speed.abs() > 100.0) {
+            scroll.speed = speed.clamp(-6000.0, 6000.0);
+            self.moving = true;
+        }
+    }
+
+    pub fn stop_scrolling(&mut self) {
+        for scroll in self.scrolls.values_mut() {
+            scroll.speed = 0.0;
+            scroll.target = scroll.position;
+        }
     }
 }
 
@@ -250,6 +295,7 @@ impl<'a> Ui<'a> {
         let last = memory.last_run.replace(now).filter(|_| memory.moving);
         let seconds = last.map_or(1.0 / 60.0, |last| (now - last).as_secs_f32().min(0.05));
         memory.moving = false;
+        memory.movable.clear();
         let (scrolled, wheel) = std::mem::take(&mut memory.scrolled);
         if scrolled != 0.0 {
             input.scroll += scrolled;
@@ -334,6 +380,7 @@ impl<'a> Ui<'a> {
         let id = id(name);
         let mut response = self.touch_id(id, area);
         let held = self.memory.held == Some((id, Button::Left));
+        self.memory.movable.push((id, false));
         let mut drag = Drag::default();
         if let Some((x, y)) = self.memory.mouse.filter(|_| held) {
             let (from_x, from_y) = self.memory.pressed_at;
@@ -605,7 +652,9 @@ impl<'a> Ui<'a> {
 
     /// `value` goes from 0.0 to 1.0. Tells whether the user changed it.
     pub fn slider(&mut self, name: impl Hash, area: Rect, value: &mut f32) -> bool {
-        let response = self.touch(name, area);
+        let id = id(name);
+        let response = self.touch_id(id, area);
+        self.memory.movable.push((id, true));
         let old = *value;
         let knob = 9.0;
         let (left, width) = (area.x + knob, area.w - 2.0 * knob);
@@ -785,6 +834,10 @@ impl<'a> Ui<'a> {
             // The page stays below the fingers. Only a wheel needs smoothing.
             if !self.input.wheel {
                 scroll.position += pixels;
+            }
+            if pixels != 0.0 {
+                scroll.speed = 0.0;
+                self.memory.last_scroll = Some(id);
             }
             self.memory.moving |= pixels != 0.0;
         }
@@ -1007,6 +1060,58 @@ mod tests {
         let drag = test.run(release(Button::Left), draw);
         assert!(drag.dropped && !drag.response.left());
         assert!(test.run(Input::default(), draw).moved.is_none());
+    }
+
+    #[test]
+    fn a_finger_knows_what_it_moves() {
+        let mut test = Test::new();
+        let mut value = 0.0;
+        test.run(Input::default(), |ui| {
+            ui.slider("s", Rect::new(0.0, 0.0, 100.0, 20.0), &mut value);
+            ui.drag("d", Rect::new(0.0, 20.0, 100.0, 20.0));
+            let button = Rect::new(0.0, 40.0, 100.0, 20.0);
+            ui.button("b", button, "B", Kind::Normal);
+        });
+        let mut carries = |y: f32| {
+            test.memory.move_mouse(Some((10.0, y)));
+            (test.memory.carries(true), test.memory.carries(false))
+        };
+        // The page can still be scrolled with a finger on a slider.
+        assert_eq!(carries(10.0), (true, false));
+        assert_eq!(carries(30.0), (true, true));
+        assert_eq!(carries(50.0), (false, false));
+        assert_eq!(carries(90.0), (false, false));
+    }
+
+    #[test]
+    fn a_finger_gives_it_a_swing() {
+        let mut test = Test::new();
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let draw = |ui: &mut Ui| {
+            let start = ui.begin_scroll("s", area);
+            ui.end_scroll(start + 5000.0);
+            start
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        test.memory.move_mouse(Some((10.0, 10.0)));
+        test.run(Input::default(), draw);
+        test.memory.scroll(50.0, false);
+        assert_eq!(test.run(Input::default(), draw), -50.0);
+        // A slow finger just stops.
+        test.memory.keep_scrolling(50.0);
+        wait();
+        assert_eq!(test.run(Input::default(), draw), -50.0);
+
+        test.memory.keep_scrolling(1000.0);
+        wait();
+        let first = test.run(Input::default(), draw);
+        wait();
+        let second = test.run(Input::default(), draw);
+        assert!(second < first && first < -50.0 && test.memory.moving);
+        // Touching it again holds it.
+        test.memory.stop_scrolling();
+        wait();
+        assert_eq!(test.run(Input::default(), draw), second);
     }
 
     #[test]

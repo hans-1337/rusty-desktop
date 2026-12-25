@@ -138,6 +138,7 @@ impl Module {
             Module::Lock => {
                 const {
                     &[
+                        known("Rusty Lock", RUSTY_LOCK),
                         known("swaylock", "swaylock"),
                         known("hyprlock", "hyprlock"),
                         known("gtklock", "gtklock"),
@@ -247,6 +248,9 @@ impl Module {
         }
     }
 }
+
+/// Our own lock screen. It has its own repository: hans-1337/rusty-lock
+pub const RUSTY_LOCK: &str = "rusty-lock";
 
 /// Whether the program at the start of a command exists.
 pub fn installed(command: &str) -> bool {

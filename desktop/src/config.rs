@@ -24,7 +24,45 @@ pub struct Config {
     pub mouse: Mouse,
     pub touchpad: Touchpad,
     pub notifications: Notifications,
+    pub idle: Idle,
     pub modules: Modules,
+}
+
+/// What happens when nobody uses the computer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Idle {
+    /// Also when the lid is closed, or "Sleep" is chosen in the Start menu.
+    pub lock_before_sleep: bool,
+    pub plugged_in: Waits,
+    pub on_battery: Waits,
+}
+
+/// After how many minutes. Zero means never.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Waits {
+    pub screen_off: u32,
+    pub lock: u32,
+    pub sleep: u32,
+}
+
+impl Default for Idle {
+    fn default() -> Self {
+        Idle {
+            lock_before_sleep: true,
+            plugged_in: Waits {
+                screen_off: 10,
+                lock: 10,
+                sleep: 0,
+            },
+            on_battery: Waits {
+                screen_off: 5,
+                lock: 5,
+                sleep: 15,
+            },
+        }
+    }
 }
 
 /// Which program does what, see `modules.rs`.

@@ -24,6 +24,9 @@ replaced by another program.
 - **Windows** with Windows 11 style title bars. Win + arrow keys snap them to halves and corners.
 - **Status icons**: volume and microphone, Wi-Fi, Bluetooth, keyboard layout, battery and performance,
   background apps such as Steam or Discord
+- **Lock and sleep** after some time, with other times on battery. The lock screen is
+  [Rusty Lock](https://github.com/hans-1337/rusty-lock), which can also be your login screen.
+- **Touchscreen**: tap, scroll and drag with a finger. A long press is a right-click.
 - **Notifications** with buttons, a list, do not disturb, and rules for each app
 - **Settings** for all of that and for wallpaper, colors, displays, mouse and touchpad, sound, battery
   health and charge limit, language, time and users
@@ -51,6 +54,9 @@ cd rusty-desktop
 ./install.sh
 ```
 
+To lock the screen, also install [Rusty Lock](https://github.com/hans-1337/rusty-lock), or one of the
+other lock screens below.
+
 Log out and choose **Rusty Desktop** on the login screen. To have a look first, run `rusty-desktop`
 inside your current desktop: it opens in a window.
 
@@ -72,13 +78,12 @@ and any other command works as well.
 | Wallpaper              | swaybg, hyprpaper, wpaperd, awww                |
 | Terminal               | kitty, foot, Alacritty, Ghostty, WezTerm        |
 | File manager           | Dolphin, Nautilus, Thunar, Nemo, PCManFM        |
-| Lock screen            | swaylock, hyprlock, gtklock, waylock            |
+| Lock screen            | Rusty Lock, swaylock, hyprlock, gtklock, waylock |
 | Screenshots            | grim + slurp, Flameshot                         |
 | Administrator password | polkit-gnome, hyprpolkitagent, lxqt-policykit   |
 
 If a program crashes, it is started again. If it doesn't work at all, the built-in part comes back.
-There is no built-in lock screen, screenshot tool or file manager yet, so these need one of the
-programs above. Without a file manager, folders open in the terminal.
+There is no built-in screenshot tool or file manager yet, so these need one of the programs above. Without a file manager, folders open in the terminal.
 
 The same in `~/.config/desktop/settings.toml`, where changes apply right away:
 
@@ -103,6 +108,18 @@ items = [
     { app = "firefox" },
     { name = "Update", command = "kitty sudo pacman -Syu" },
 ]
+```
+
+The times for locking and sleep, in minutes. `0` means never:
+
+```toml
+[idle]
+lock_before_sleep = true
+
+[idle.on_battery]
+screen_off = 5
+lock = 5
+sleep = 15
 ```
 
 To suggest one more program in Settings, add a line to [`modules.rs`](desktop/src/modules.rs).

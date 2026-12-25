@@ -13,6 +13,7 @@
 mod desktop_menu;
 mod devices;
 mod displays;
+mod lock;
 mod look;
 mod modules;
 mod notifications;
@@ -29,6 +30,7 @@ use desktop::{
     apps::{self, App, SETTINGS_ID},
     canvas::{Fonts, Rect},
     config::{Config, Spot},
+    handle_touch,
     icons::Icons,
     lang::{self, t},
     modules::Module,
@@ -39,6 +41,7 @@ use desktop::{
         locale::{self, Clock},
     },
     theme::Theme,
+    touch::{self, Touch, Touched},
     ui::{Align, Input, Key, Memory, Painter, SMALL, Ui},
     wayland::{button, key, scroll, show, watch_config},
 };
@@ -63,6 +66,7 @@ use smithay_client_toolkit::{
                 wl_pointer::WlPointer,
                 wl_seat::WlSeat,
                 wl_surface::WlSurface,
+                wl_touch::WlTouch,
             },
         },
         protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
@@ -138,6 +142,7 @@ fn main() -> Result<()> {
         picture: None,
         waiting: false,
         mouse: None,
+        touch: Touch::default(),
         keyboard: None,
         control: false,
         closed: false,
@@ -261,6 +266,7 @@ pub struct Settings {
     /// The screen isn't ready for another picture yet.
     waiting: bool,
     mouse: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
+    touch: Touch,
     keyboard: Option<WlKeyboard>,
     control: bool,
     closed: bool,
@@ -612,6 +618,51 @@ impl WindowHandler for Settings {
     }
 }
 
+impl Touched for Settings {
+    fn touch(&mut self) -> &mut Touch {
+        &mut self.touch
+    }
+
+    fn loop_handle(&self) -> LoopHandle<'static, Self> {
+        self.events.clone()
+    }
+
+    fn memory(&mut self, _: &WlSurface) -> Option<&mut Memory> {
+        Some(&mut self.memory)
+    }
+
+    /// Also for a finger, which works like a mouse.
+    fn mouse_event(&mut self, event: &PointerEvent) {
+        if event.surface != *self.window.wl_surface() {
+            return;
+        }
+        if let PointerEventKind::Enter { serial } = event.kind
+            && let Some((_, Some(cursor))) = &self.mouse
+        {
+            cursor.set_shape(serial, Shape::Default);
+        }
+        let position = match event.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => Some((event.position.0 as f32, event.position.1 as f32)),
+        };
+        self.needs_draw |= self.memory.move_mouse(position) || self.memory.moving;
+        let mut input = Input::default();
+        match &event.kind {
+            PointerEventKind::Press { button: code, .. } => input.press = button(*code),
+            PointerEventKind::Release { button: code, .. } => input.release = button(*code),
+            PointerEventKind::Axis { vertical, .. } => {
+                let (pixels, wheel) = scroll(vertical);
+                self.memory.scroll(pixels, wheel);
+                self.needs_draw |= pixels != 0.0;
+            }
+            _ => return,
+        }
+        if input.press.is_some() || input.release.is_some() {
+            self.run(input);
+        }
+    }
+}
+
 impl PointerHandler for Settings {
     fn pointer_frame(
         &mut self,
@@ -621,33 +672,7 @@ impl PointerHandler for Settings {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if event.surface != *self.window.wl_surface() {
-                continue;
-            }
-            if let PointerEventKind::Enter { serial } = event.kind
-                && let Some((_, Some(cursor))) = &self.mouse
-            {
-                cursor.set_shape(serial, Shape::Default);
-            }
-            let position = match event.kind {
-                PointerEventKind::Leave { .. } => None,
-                _ => Some((event.position.0 as f32, event.position.1 as f32)),
-            };
-            self.needs_draw |= self.memory.move_mouse(position);
-            let mut input = Input::default();
-            match &event.kind {
-                PointerEventKind::Press { button: code, .. } => input.press = button(*code),
-                PointerEventKind::Release { button: code, .. } => input.release = button(*code),
-                PointerEventKind::Axis { vertical, .. } => {
-                    let (pixels, wheel) = scroll(vertical);
-                    self.memory.scroll(pixels, wheel);
-                    self.needs_draw |= pixels != 0.0;
-                }
-                _ => continue,
-            }
-            if input.press.is_some() || input.release.is_some() {
-                self.run(input);
-            }
+            self.mouse_event(event);
         }
     }
 }
@@ -788,6 +813,9 @@ impl SeatHandler for Settings {
                     self.mouse = Some((pointer, cursor));
                 }
             }
+            Capability::Touch if self.touch.device.is_none() => {
+                self.touch.device = self.seats.get_touch(qh, &seat).ok();
+            }
             Capability::Keyboard if self.keyboard.is_none() => {
                 let repeat =
                     Box::new(|settings: &mut Settings, _: &WlKeyboard, event| settings.key(&event));
@@ -817,6 +845,12 @@ impl SeatHandler for Settings {
                     pointer.release();
                 }
                 self.needs_draw |= self.memory.move_mouse(None);
+            }
+            Capability::Touch => {
+                touch::cancel(self);
+                if let Some(device) = self.touch.device.take() {
+                    device.release();
+                }
             }
             Capability::Keyboard => {
                 if let Some(keyboard) = self.keyboard.take() {
@@ -861,6 +895,7 @@ delegate_shm!(Settings);
 delegate_seat!(Settings);
 delegate_pointer!(Settings);
 delegate_keyboard!(Settings);
+handle_touch!(Settings);
 delegate_xdg_shell!(Settings);
 delegate_xdg_window!(Settings);
 delegate_registry!(Settings);

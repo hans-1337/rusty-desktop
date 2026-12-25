@@ -32,6 +32,7 @@ use crate::{
     utils::{prelude::*, quirks::workspace_overview_is_open},
     wayland::handlers::{
         image_copy_capture::{SessionHolder, cursor_capture_constraints},
+        xdg_shell::PopupGrabData,
         xwayland_keyboard_grab::XWaylandGrabSeat,
     },
 };
@@ -52,7 +53,7 @@ use smithay::{
         PointerAxisEvent, ProximityState, TabletToolButtonEvent, TabletToolEvent,
         TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TouchEvent,
     },
-    desktop::{WindowSurfaceType, utils::under_from_surface_tree},
+    desktop::{PopupUngrabStrategy, WindowSurfaceType, utils::under_from_surface_tree},
     input::{
         Seat,
         keyboard::KeyboardHandle,
@@ -108,6 +109,27 @@ pub enum InputBackendId {
     Ei(smithay::reexports::reis::eis::Connection),
     /// The `zwp_virtual_keyboard_v1` protocol (all virtual keyboards share this source)
     VirtualKeyboard,
+}
+
+/// Closes open popups when something else is touched, like a menu closes when the pointer
+/// clicks elsewhere. For the pointer, the popup grab does this itself.
+fn dismiss_popups_of_others(seat: &Seat<State>, touched: Option<&PointerFocusTarget>) {
+    let Some(data) = seat.user_data().get::<PopupGrabData>() else {
+        return;
+    };
+    let Some(mut grab) = data.take() else {
+        return;
+    };
+    let popup = grab.current_grab();
+    let same_client = popup
+        .as_ref()
+        .and_then(|popup| popup.wl_surface())
+        .is_some_and(|surface| touched.is_some_and(|target| target.same_client_as(&surface.id())));
+    if same_client {
+        data.set(Some(grab));
+    } else if !grab.has_ended() {
+        grab.ungrab(PopupUngrabStrategy::All);
+    }
 }
 
 /// Used for debouncing focus updates due to pointer motion, if after the focus change is
@@ -1520,6 +1542,10 @@ impl State {
 
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
+                    if !touch.is_grabbed() {
+                        let on = under.as_ref().map(|(target, _)| target);
+                        dismiss_popups_of_others(&seat, on);
+                    }
                     // change the keyboard focus unless the touch is grabbed, like pointer buttons
                     if !touch.is_grabbed()
                         && let Some(target) = focus_target.as_ref()

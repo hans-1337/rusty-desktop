@@ -31,6 +31,13 @@ pub struct Battery {
     pub watts: f64,
 }
 
+impl Battery {
+    /// Whether the computer gets its power from a cable.
+    pub fn is_plugged_in(&self) -> bool {
+        self.charging || self.waiting || self.full
+    }
+}
+
 /// One of the batteries. Some laptops have two.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {

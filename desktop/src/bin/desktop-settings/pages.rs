@@ -32,6 +32,7 @@ pub enum Page {
     Devices,
     Sound,
     Power,
+    Lock,
     Keyboard,
     Time,
     Users,
@@ -53,6 +54,7 @@ impl Page {
             "devices" => Page::Devices,
             "sound" => Page::Sound,
             "power" => Page::Power,
+            "lock" | "sleep" => Page::Lock,
             "keyboard" | "language" => Page::Keyboard,
             "time" => Page::Time,
             "users" => Page::Users,
@@ -75,6 +77,7 @@ impl Page {
             Page::Devices => ("mouse", t("Devices", "Zařízení")),
             Page::Sound => ("volume", t("Sound", "Zvuk")),
             Page::Power => ("battery", t("Battery and power", "Baterie a výkon")),
+            Page::Lock => ("lock", t("Lock and sleep", "Zámek a spánek")),
             Page::Keyboard => ("keyboard", t("Language and keyboard", "Jazyk a klávesnice")),
             Page::Time => ("clock", t("Date and time", "Datum a čas")),
             Page::Users => ("users", t("Users", "Uživatelé")),
@@ -160,6 +163,13 @@ impl Page {
                 ("Screen brightness", "Jas obrazovky"),
                 ("Power saver", "Úspora energie"),
             ],
+            Page::Lock => &[
+                ("Lock the screen after some time", "Zamknout po nějaké době"),
+                ("Sleep after some time", "Uspat po nějaké době"),
+                ("Turn off the screen", "Vypnout obrazovku"),
+                ("Lock screen", "Zamykací obrazovka"),
+                ("Login screen", "Přihlašovací obrazovka"),
+            ],
             Page::Keyboard => &[
                 ("Language", "Jazyk"),
                 ("Keyboard layouts", "Rozložení klávesnice"),
@@ -225,6 +235,7 @@ pub fn sections() -> [(&'static str, &'static [Page]); 4] {
         (
             t("System", "Systém"),
             &[
+                Page::Lock,
                 Page::Keyboard,
                 Page::Time,
                 Page::Users,
@@ -349,6 +360,7 @@ impl Settings {
                 });
                 rows.message(ui, &self.status);
             }
+            Page::Lock => self.lock_page(ui, &mut rows),
             Page::Bluetooth => {
                 rows.message(ui, &self.status);
                 if self.status.question.is_some() {

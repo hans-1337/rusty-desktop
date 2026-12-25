@@ -7,6 +7,7 @@ use std::{env, fs, os::unix::net::UnixDatagram, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use desktop::{
+    config::Config,
     modules::{self, Module},
     system::audio::{self, Which},
 };
@@ -42,7 +43,14 @@ pub fn run(command: &str) -> Result<()> {
         }
         "terminal" => return Err(modules::become_program(Module::Terminal)),
         "files" => return Err(modules::become_program(Module::Files)),
-        "lock" => return Err(modules::become_program(Module::Lock)),
+        // The taskbar looks after the lock screen. Without one, or without a
+        // taskbar, the other way tells what is missing.
+        "lock" => {
+            let modules = Config::load().modules;
+            if Module::Lock.command(&modules).is_none() || send(command).is_err() {
+                return Err(modules::become_program(Module::Lock));
+            }
+        }
         "screenshot" => return Err(modules::become_program(Module::Screenshot)),
         _ => bail!(
             "Usage: taskbar [start | notifications | do-not-disturb | next-layout | volume-up | \

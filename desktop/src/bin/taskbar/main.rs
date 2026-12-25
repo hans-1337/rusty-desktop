@@ -24,6 +24,7 @@ mod commands;
 mod desktop_icons;
 mod desktop_menu;
 mod handlers;
+mod idle;
 mod notices;
 mod popups;
 mod programs;
@@ -57,6 +58,7 @@ use desktop::{
     panels::{BluetoothState, NetworkState},
     system::{self, Event, Status, System, locale},
     theme::Theme,
+    touch::Touch,
     ui::{Input, Memory, Painter, Ui},
     wayland::{show, watch_config},
 };
@@ -104,6 +106,7 @@ use tiny_skia::Pixmap;
 use crate::{
     buttons::{Button, Click, Window, buttons},
     desktop_icons::DesktopIcons,
+    idle::Idle,
     notices::{NoticeWindow, Notices},
     popups::{Popup, Side},
     programs::Programs,
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
         pool: SlotPool::new(4096, &shm)?,
         shm,
         registry,
-        qh,
+        qh: qh.clone(),
         events: handle.clone(),
         painter: Some(Painter {
             fonts: Fonts::new(&config.look.font)?,
@@ -165,6 +168,7 @@ fn main() -> Result<()> {
         flyout: None,
         notice_window: None,
         mouse: None,
+        touch: Touch::default(),
         keyboard: None,
         seat: None,
         serial: 0,
@@ -191,6 +195,7 @@ fn main() -> Result<()> {
         notices: Notices::default(),
         bell: Rect::default(),
         programs: Programs::new(programs),
+        idle: Idle::new(&globals, &qh),
         config,
     };
     taskbar.find_pinned();
@@ -283,6 +288,7 @@ pub struct Taskbar {
     notice_window: Option<NoticeWindow>,
 
     mouse: Option<Mouse>,
+    touch: Touch,
     keyboard: Option<Keyboard>,
     seat: Option<WlSeat>,
     /// The number of the last click or key.
@@ -323,6 +329,7 @@ pub struct Taskbar {
     /// Where the bell is on the bar.
     bell: Rect,
     programs: Programs,
+    idle: Idle,
 }
 
 /// Something on the screen that is drawn with `Ui`.
@@ -774,8 +781,15 @@ impl Taskbar {
         if let Event::Notification(message) = event {
             return self.notice_message(message);
         }
+        if let Event::Sleep(news) = event {
+            return self.sleep_news(news);
+        }
         let menu = matches!(event, Event::TrayMenu(_));
+        let battery = matches!(event, Event::Battery(..));
         self.status.apply(event);
+        if battery {
+            self.update_idle();
+        }
         if menu
             && !self.status.tray_menu.is_empty()
             && let Some((key, bar, area)) = self.wanted_menu.take()
@@ -844,6 +858,7 @@ impl Taskbar {
             self.programs.try_again();
             self.update_programs();
         }
+        self.update_idle();
         self.redraw_all();
     }
 
@@ -883,6 +898,7 @@ impl Taskbar {
                 self.toggle(Popup::Notifications, bar, area);
             }
             "do-not-disturb" => self.change_do_not_disturb(),
+            "lock" => self.lock::<()>(None),
             "brightness" => self.system.read_brightness(),
             _ => eprintln!("Unknown command: {command}"),
         }

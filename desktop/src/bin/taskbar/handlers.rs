@@ -13,7 +13,9 @@ use cosmic_client_toolkit::{
     wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as WindowId,
 };
 use desktop::{
-    ui::{Button, Input, Key},
+    handle_touch,
+    touch::{self, Touch, Touched},
+    ui::{Button, Input, Key, Memory},
     wayland::{button, key, scroll},
 };
 use smithay_client_toolkit::{
@@ -22,6 +24,7 @@ use smithay_client_toolkit::{
     delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup, delegate_xdg_shell,
     output::{OutputHandler, OutputState},
     reexports::{
+        calloop::LoopHandle,
         client::{
             Connection, QueueHandle, WEnum,
             protocol::{
@@ -30,6 +33,7 @@ use smithay_client_toolkit::{
                 wl_pointer::WlPointer,
                 wl_seat::WlSeat,
                 wl_surface::WlSurface,
+                wl_touch::WlTouch,
             },
         },
         protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
@@ -130,6 +134,88 @@ impl Taskbar {
     }
 }
 
+impl Touched for Taskbar {
+    fn touch(&mut self) -> &mut Touch {
+        &mut self.touch
+    }
+
+    fn loop_handle(&self) -> LoopHandle<'static, Self> {
+        self.events.clone()
+    }
+
+    fn memory(&mut self, surface: &WlSurface) -> Option<&mut Memory> {
+        let target = self.target(surface)?;
+        Some(&mut self.view(target)?.memory)
+    }
+
+    /// Also for a finger, which works like a mouse.
+    fn mouse_event(&mut self, event: &PointerEvent) {
+        if let PointerEventKind::Enter { serial } = event.kind
+            && let Some(cursor) = self.mouse.as_ref().and_then(|mouse| mouse.cursor.as_ref())
+        {
+            cursor.set_shape(serial, Shape::Default);
+        }
+        if let PointerEventKind::Press { serial, .. } = event.kind {
+            self.serial = serial;
+        }
+        let Some(target) = self.target(&event.surface) else {
+            match event.kind {
+                PointerEventKind::Press { .. } => self.close_popup(),
+                PointerEventKind::Release { button: code, .. }
+                    if button(code) == Some(Button::Right) =>
+                {
+                    let layer = (self.wallpapers.iter())
+                        .map(|wallpaper| wallpaper.layer.clone())
+                        .find(|layer| *layer.wl_surface() == event.surface);
+                    if let Some(layer) = layer {
+                        let (x, y) = event.position;
+                        self.open_desktop_menu(&layer, (x as f32, y as f32));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        };
+        if let Target::Bar(index) = target {
+            self.last_bar = index;
+        }
+        if target == Target::Icons && matches!(event.kind, PointerEventKind::Press { .. }) {
+            self.close_popup();
+        }
+        let Some(view) = self.view(target) else {
+            return;
+        };
+        let position = match event.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => Some((event.position.0 as f32, event.position.1 as f32)),
+        };
+        view.needs_draw |= view.memory.move_mouse(position) || view.memory.moving;
+
+        if target == Target::Notices {
+            self.hold_notices(position.is_some());
+        }
+
+        let mut input = Input::default();
+        match &event.kind {
+            PointerEventKind::Press { button: code, .. } => input.press = button(*code),
+            PointerEventKind::Release { button: code, .. } => input.release = button(*code),
+            PointerEventKind::Axis { vertical, .. } => {
+                let (pixels, wheel) = scroll(vertical);
+                if pixels != 0.0 {
+                    if let Some(view) = self.view(target) {
+                        view.memory.scroll(pixels, wheel);
+                        view.needs_draw = true;
+                    }
+                }
+            }
+            _ => return,
+        }
+        if input.press.is_some() || input.release.is_some() {
+            self.run(target, input);
+        }
+    }
+}
+
 impl PointerHandler for Taskbar {
     fn pointer_frame(
         &mut self,
@@ -139,69 +225,7 @@ impl PointerHandler for Taskbar {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if let PointerEventKind::Enter { serial } = event.kind
-                && let Some(cursor) = self.mouse.as_ref().and_then(|mouse| mouse.cursor.as_ref())
-            {
-                cursor.set_shape(serial, Shape::Default);
-            }
-            if let PointerEventKind::Press { serial, .. } = event.kind {
-                self.serial = serial;
-            }
-            let Some(target) = self.target(&event.surface) else {
-                match event.kind {
-                    PointerEventKind::Press { .. } => self.close_popup(),
-                    PointerEventKind::Release { button: code, .. }
-                        if button(code) == Some(Button::Right) =>
-                    {
-                        let layer = (self.wallpapers.iter())
-                            .map(|wallpaper| wallpaper.layer.clone())
-                            .find(|layer| *layer.wl_surface() == event.surface);
-                        if let Some(layer) = layer {
-                            let (x, y) = event.position;
-                            self.open_desktop_menu(&layer, (x as f32, y as f32));
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            };
-            if let Target::Bar(index) = target {
-                self.last_bar = index;
-            }
-            if target == Target::Icons && matches!(event.kind, PointerEventKind::Press { .. }) {
-                self.close_popup();
-            }
-            let Some(view) = self.view(target) else {
-                continue;
-            };
-            let position = match event.kind {
-                PointerEventKind::Leave { .. } => None,
-                _ => Some((event.position.0 as f32, event.position.1 as f32)),
-            };
-            view.needs_draw |= view.memory.move_mouse(position);
-
-            if target == Target::Notices {
-                self.hold_notices(position.is_some());
-            }
-
-            let mut input = Input::default();
-            match &event.kind {
-                PointerEventKind::Press { button: code, .. } => input.press = button(*code),
-                PointerEventKind::Release { button: code, .. } => input.release = button(*code),
-                PointerEventKind::Axis { vertical, .. } => {
-                    let (pixels, wheel) = scroll(vertical);
-                    if pixels != 0.0 {
-                        if let Some(view) = self.view(target) {
-                            view.memory.scroll(pixels, wheel);
-                            view.needs_draw = true;
-                        }
-                    }
-                }
-                _ => continue,
-            }
-            if input.press.is_some() || input.release.is_some() {
-                self.run(target, input);
-            }
+            self.mouse_event(event);
         }
     }
 }
@@ -509,6 +533,9 @@ impl SeatHandler for Taskbar {
                 let cursor = shapes.map(|shapes| shapes.get_shape_device(&pointer, qh));
                 self.mouse = Some(Mouse { cursor, pointer });
             }
+            Capability::Touch if self.touch.device.is_none() => {
+                self.touch.device = self.seats.get_touch(qh, &seat).ok();
+            }
             Capability::Keyboard if self.keyboard.is_none() => {
                 let repeat = Box::new(|taskbar: &mut Taskbar, _: &WlKeyboard, event| {
                     taskbar.key(&event);
@@ -528,6 +555,7 @@ impl SeatHandler for Taskbar {
             _ => return,
         }
         self.seat = Some(seat);
+        self.update_idle();
     }
 
     fn remove_capability(
@@ -550,6 +578,12 @@ impl SeatHandler for Taskbar {
                 }
                 for bar in &mut self.bars {
                     bar.view.needs_draw |= bar.view.memory.move_mouse(None);
+                }
+            }
+            Capability::Touch => {
+                touch::cancel(self);
+                if let Some(device) = self.touch.device.take() {
+                    device.release();
                 }
             }
             Capability::Keyboard => {
@@ -592,6 +626,7 @@ delegate_shm!(Taskbar);
 delegate_seat!(Taskbar);
 delegate_pointer!(Taskbar);
 delegate_keyboard!(Taskbar);
+handle_touch!(Taskbar);
 delegate_layer!(Taskbar);
 delegate_xdg_shell!(Taskbar);
 delegate_xdg_popup!(Taskbar);

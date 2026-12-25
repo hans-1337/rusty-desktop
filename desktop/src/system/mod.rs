@@ -12,6 +12,7 @@ pub mod locale;
 pub mod network;
 pub mod notifications;
 pub mod power;
+pub mod sleep;
 pub mod tray;
 pub mod users;
 
@@ -62,6 +63,8 @@ pub enum Event {
     Brightness(Option<f32>),
     /// For the taskbar, it isn't a part of `Status`.
     Notification(notifications::Message),
+    /// The same goes for this one.
+    Sleep(sleep::News),
     Tray(Vec<tray::Item>),
     TrayMenu(Vec<tray::MenuLine>),
     /// A task from `System::task` ended.
@@ -82,7 +85,7 @@ impl Status {
             Event::ChargeLimit(limit) => self.charge_limit = limit,
             Event::Profiles(profiles) => self.profiles = profiles,
             Event::Brightness(brightness) => self.brightness = brightness,
-            Event::Notification(_) => {}
+            Event::Notification(_) | Event::Sleep(_) => {}
             Event::Tray(tray) => self.tray = tray,
             Event::TrayMenu(menu) => self.tray_menu = menu,
             Event::Done(result) => {
@@ -129,6 +132,7 @@ impl System {
         if for_taskbar {
             tray::watch(system.clone());
             notifications::watch(system.clone());
+            sleep::watch(system.clone());
         }
         (system, receiver)
     }
