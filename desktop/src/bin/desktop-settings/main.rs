@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The Settings app. `desktop-settings sound` opens a certain page.
+//!
+//! - `rows.rs`: rows of settings, with a text and a control
+//! - `pages.rs`: the list of pages, and what is on the simple ones
+//! - `look.rs`, `taskbar.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
+//! - this file: the window
+//!
+//! Every change is saved right away to ~/.config/desktop/settings.toml. The
+//! taskbar watches that file, so the change can be seen at once.
+
+mod devices;
+mod displays;
+mod look;
+mod modules;
+mod notifications;
+mod pages;
+mod rows;
+mod taskbar;
+mod users;
+
+use std::{thread, time::Duration};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use desktop::{
+    apps::{self, App, SETTINGS_ID},
+    canvas::{Fonts, Rect},
+    config::{Config, Spot},
+    icons::Icons,
+    lang::{self, t},
+    modules::Module,
+    panels::{BluetoothState, NetworkState},
+    system::{
+        Event, Status, System,
+        about::{self, About},
+        locale::{self, Clock},
+    },
+    theme::Theme,
+    ui::{Align, Input, Key, Memory, Painter, SMALL, Ui},
+    wayland::{button, key, scroll, show, watch_config},
+};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{
+            EventLoop, LoopHandle,
+            channel::{Event as ChannelEvent, Sender, channel},
+            timer::{TimeoutAction, Timer},
+        },
+        calloop_wayland_source::WaylandSource,
+        client::{
+            Connection, QueueHandle,
+            globals::registry_queue_init,
+            protocol::{
+                wl_keyboard::WlKeyboard,
+                wl_output::{Transform, WlOutput},
+                wl_pointer::WlPointer,
+                wl_seat::WlSeat,
+                wl_surface::WlSurface,
+            },
+        },
+        protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+            Shape, WpCursorShapeDeviceV1,
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{
+            PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager,
+        },
+    },
+    shell::{
+        WaylandSurface,
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+
+use crate::{devices::Device, displays::Displays, look::Preview, pages::Page, users::Users};
+
+const SIZE: (u32, u32) = (1000, 700);
+const SMALLEST: (u32, u32) = (640, 420);
+const SIDE: f32 = 230.0;
+
+fn main() -> Result<()> {
+    let connection = Connection::connect_to_env().context("No Wayland desktop is running")?;
+    let (globals, queue) = registry_queue_init::<Settings>(&connection)?;
+    let qh = queue.handle();
+    let mut events = EventLoop::<Settings>::try_new()?;
+    let handle = events.handle();
+
+    let config = Config::load();
+    lang::set(config.language);
+    let page = std::env::args().nth(1).unwrap_or_default();
+    let page = Page::find(&page);
+
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let shell = XdgShell::bind(&globals, &qh)?;
+    let surface = compositor.create_surface(&qh);
+    let window = shell.create_window(surface, WindowDecorations::RequestServer, &qh);
+    window.set_title(t("Settings", "Nastavení"));
+    window.set_app_id(SETTINGS_ID);
+    window.set_min_size(Some(SMALLEST));
+    window.commit();
+
+    let shm = Shm::bind(&globals, &qh)?;
+    let (system, system_events) = System::start(false);
+    let (lists, finished_lists) = channel();
+    let mut settings = Settings {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
+        pool: SlotPool::new((SIZE.0 * SIZE.1 * 4) as usize, &shm)?,
+        shm,
+        events: handle.clone(),
+        painter: Some(Painter {
+            fonts: Fonts::new(&config.look.font)?,
+            icons: Icons::new(&config.look.icon_theme),
+        }),
+        window,
+        size: (0, 0),
+        scale: 1.0,
+        memory: Memory::default(),
+        needs_draw: false,
+        picture: None,
+        mouse: None,
+        keyboard: None,
+        control: false,
+        closed: false,
+        page,
+        texts: Texts::new(&config),
+        config,
+        status: Status::default(),
+        system,
+        network: NetworkState::default(),
+        bluetooth: BluetoothState::default(),
+        displays: Displays::new(&globals, &qh),
+        devices: Vec::new(),
+        users: Users::default(),
+        about: None,
+        selected_item: None,
+        own_command: None,
+        qh: qh.clone(),
+        lists: Lists::default(),
+        sender: lists,
+        previews: Vec::new(),
+        apps: Vec::new(),
+    };
+    settings.open_page(page);
+
+    // Long lists take a moment to load, the window shouldn't wait for them.
+    let sender = settings.sender.clone();
+    thread::spawn(move || {
+        let _ = sender.send(Loaded::Layouts(locale::keyboard_layouts()));
+        let _ = sender.send(Loaded::Clock(locale::clock()));
+        let _ = sender.send(Loaded::Zones(locale::time_zones()));
+        let _ = sender.send(Loaded::languages());
+        let _ = sender.send(Loaded::Apps(apps::all()));
+    });
+    look::load_previews(&settings.sender);
+
+    WaylandSource::new(connection, queue)
+        .insert(events.handle())
+        .map_err(|err| err.error)?;
+    handle
+        .insert_source(system_events, |event, _, settings| {
+            if let ChannelEvent::Msg(event) = event {
+                let done = match &event {
+                    Event::Done(result) => Some(result.is_ok()),
+                    _ => None,
+                };
+                settings.status.apply(event);
+                if let Some(worked) = done {
+                    if settings.page == Page::Users {
+                        settings.users.refresh(worked);
+                    }
+                    // It may have changed the clock or the language.
+                    settings.read_system();
+                }
+                settings.needs_draw = true;
+            }
+        })
+        .map_err(|err| err.error)?;
+    handle
+        .insert_source(finished_lists, |event, _, settings| {
+            if let ChannelEvent::Msg(loaded) = event {
+                settings.loaded(loaded);
+                settings.needs_draw = true;
+            }
+        })
+        .map_err(|err| err.error)?;
+    // For the time, and for how full the memory is.
+    let next_minute = || Duration::from_secs(60 - Utc::now().timestamp() as u64 % 60);
+    handle
+        .insert_source(
+            Timer::from_duration(next_minute()),
+            move |_, _, settings| {
+                settings.needs_draw |= settings.page == Page::Time;
+                if settings.page == Page::About {
+                    settings.read_about();
+                }
+                TimeoutAction::ToDuration(next_minute())
+            },
+        )
+        .map_err(|err| err.error)?;
+    if let Err(err) = watch_config(&handle, Settings::read_config) {
+        eprintln!("Couldn't watch the settings: {err}");
+    }
+
+    while !settings.closed {
+        events.dispatch(None, &mut settings)?;
+        if settings.needs_draw {
+            settings.run(Input::default());
+        }
+        if let Some(picture) = settings.picture.take() {
+            let surface = settings.window.wl_surface();
+            show(&mut settings.pool, surface, &picture, settings.scale);
+        }
+    }
+    Ok(())
+}
+
+pub struct Settings {
+    registry: RegistryState,
+    outputs: OutputState,
+    seats: SeatState,
+    shm: Shm,
+    pool: SlotPool,
+    cursor_shapes: Option<CursorShapeManager>,
+    events: LoopHandle<'static, Self>,
+    /// It is only taken out while the window is drawn.
+    painter: Option<Painter>,
+
+    window: Window,
+    /// Zero until the window manager tells us.
+    size: (u32, u32),
+    scale: f32,
+    memory: Memory,
+    needs_draw: bool,
+    /// Drawn, but not on the screen yet.
+    picture: Option<tiny_skia::Pixmap>,
+    mouse: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
+    keyboard: Option<WlKeyboard>,
+    control: bool,
+    closed: bool,
+
+    page: Page,
+    config: Config,
+    status: Status,
+    system: System,
+    network: NetworkState,
+    bluetooth: BluetoothState,
+    displays: Displays,
+    devices: Vec<Device>,
+    users: Users,
+    about: Option<About>,
+    /// The item of the taskbar that was clicked on the page "Taskbar".
+    selected_item: Option<Spot>,
+    /// The module that gets a command typed in by hand.
+    own_command: Option<Module>,
+    qh: QueueHandle<Self>,
+    lists: Lists,
+    sender: Sender<Loaded>,
+    texts: Texts,
+    /// Pictures that can be the wallpaper.
+    previews: Vec<Preview>,
+    apps: Vec<App>,
+}
+
+/// Things to choose from.
+#[derive(Default)]
+pub struct Lists {
+    pub layouts: Vec<(String, String)>,
+    pub zones: Vec<String>,
+    pub clock: Clock,
+    pub language: String,
+    pub ready_languages: Vec<String>,
+    pub more_languages: Vec<String>,
+}
+
+pub enum Loaded {
+    Layouts(Vec<(String, String)>),
+    Zones(Vec<String>),
+    Clock(Clock),
+    Languages(String, Vec<String>, Vec<String>),
+    Apps(Vec<App>),
+    Preview(Preview),
+    About(About),
+}
+
+/// What is in the text fields.
+pub struct Texts {
+    pub wallpaper: String,
+    pub accent: String,
+    pub font: String,
+    pub icon_theme: String,
+    pub date_format: String,
+    pub search: String,
+    pub layout: String,
+    /// The command for a module, and one that starts with the desktop.
+    pub command: String,
+    pub also_start: String,
+    pub time: String,
+    /// The search for settings.
+    pub find: String,
+}
+
+impl Texts {
+    fn new(config: &Config) -> Self {
+        Texts {
+            wallpaper: config.look.wallpaper.clone(),
+            accent: config.look.accent.clone(),
+            font: config.look.font.clone(),
+            icon_theme: config.look.icon_theme.clone(),
+            date_format: config.clock.date_format.clone(),
+            search: String::new(),
+            layout: String::new(),
+            command: String::new(),
+            also_start: String::new(),
+            time: String::new(),
+            find: String::new(),
+        }
+    }
+}
+
+impl Loaded {
+    fn languages() -> Self {
+        let (ready, more) = locale::languages();
+        Loaded::Languages(locale::system_language(), ready, more)
+    }
+}
+
+impl Settings {
+    fn loaded(&mut self, loaded: Loaded) {
+        match loaded {
+            Loaded::Layouts(layouts) => self.lists.layouts = layouts,
+            Loaded::Zones(zones) => self.lists.zones = zones,
+            Loaded::Clock(clock) => self.lists.clock = clock,
+            Loaded::Languages(language, ready, more) => {
+                self.lists.language = language;
+                self.lists.ready_languages = ready;
+                self.lists.more_languages = more;
+            }
+            Loaded::Apps(apps) => self.apps = apps,
+            Loaded::Preview(preview) => self.previews.push(preview),
+            Loaded::About(about) => self.about = Some(about),
+        }
+    }
+
+    fn read_system(&self) {
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let _ = sender.send(Loaded::Clock(locale::clock()));
+            let _ = sender.send(Loaded::languages());
+        });
+    }
+
+    fn read_about(&self) {
+        let (sender, config) = (self.sender.clone(), self.config.clone());
+        let screens = self.displays.describe();
+        thread::spawn(move || {
+            let _ = sender.send(Loaded::About(about::read_all(&config, &screens)));
+        });
+    }
+
+    pub fn open_page(&mut self, page: Page) {
+        if self.page == Page::Bluetooth && page != Page::Bluetooth {
+            self.system.search_bluetooth(false);
+        }
+        self.page = page;
+        self.selected_item = None;
+        self.status.error = None;
+        self.texts.search.clear();
+        self.texts.layout.clear();
+        self.memory.scroll_to_top();
+        self.memory.again = true;
+        match page {
+            Page::Network => self.system.read_network(true),
+            Page::Bluetooth => {
+                self.system.read_bluetooth();
+                self.system.search_bluetooth(true);
+            }
+            Page::Power => self.system.read_brightness(),
+            Page::Devices => self.devices = devices::devices(),
+            Page::Users => self.users = Users::read(),
+            Page::About => self.read_about(),
+            _ => {}
+        }
+    }
+
+    fn run(&mut self, mut input: Input) {
+        if self.size.0 == 0 {
+            return;
+        }
+        // Usually once, or twice when the first run changed something.
+        for _ in 0..6 {
+            self.needs_draw = false;
+            let Some(mut painter) = self.painter.take() else {
+                return;
+            };
+            let mut memory = std::mem::take(&mut self.memory);
+            let size = (self.size.0 as f32, self.size.1 as f32);
+            let before = self.config.clone();
+            let mut ui = Ui::new(
+                &mut painter,
+                &mut memory,
+                Theme::new(&self.config),
+                std::mem::take(&mut input),
+                size,
+                self.scale,
+            );
+            self.draw(&mut ui);
+            self.picture = Some(ui.finish());
+            let again = memory.again || self.memory.again;
+            if self.memory.again {
+                // Another page was opened.
+                memory.scroll_to_top();
+                memory.focus = None;
+            }
+            self.memory = memory;
+            self.painter = Some(painter);
+            if self.config != before {
+                self.config.save();
+                self.config_changed(&before);
+            } else if !again {
+                return;
+            }
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        let (width, height) = ui.size();
+        let whole = Rect::new(0.0, 0.0, width, height);
+        ui.fill(whole, 0.0, ui.theme.frame);
+        self.draw_side(ui, height);
+
+        // The page is a sheet that lies on the frame of the window.
+        let sheet = Rect::new(SIDE, 0.0, width - SIDE, height);
+        let round = ui.theme.corners * 1.5;
+        let larger = Rect::new(sheet.x, 0.0, sheet.w + round, height + round);
+        ui.fill(larger, round, ui.theme.background);
+        let area = Rect::new(sheet.x, 8.0, sheet.w - 4.0, height - 8.0);
+        let top = ui.begin_scroll("page", area);
+        // Very long lines are hard to read.
+        let width = (area.w - 56.0).min(780.0);
+        let x = area.x + ((area.w - width) / 2.0).round();
+        let title = Rect::new(x + 2.0, top + 16.0, width, 36.0);
+        ui.text(title, Align::Left, ui.bold(23.0), self.page.label().1);
+        let end = self.draw_page(ui, x, width, title.bottom() + 14.0);
+        ui.end_scroll(end + 20.0);
+    }
+
+    /// The search and the list of pages.
+    fn draw_side(&mut self, ui: &mut Ui, height: f32) {
+        let field = Rect::new(12.0, 8.0, SIDE - 24.0, 34.0);
+        let hint = t("Find a setting", "Najít nastavení");
+        ui.field("find", field, &mut self.texts.find, hint, false, false);
+        let mut wanted = None;
+        let area = Rect::new(0.0, 48.0, SIDE - 4.0, height - 48.0);
+        let mut y = ui.begin_scroll("side", area);
+        if self.texts.find.trim().is_empty() {
+            for (title, pages) in pages::sections() {
+                y += 5.0;
+                let label = Rect::new(24.0, y, SIDE - 40.0, 20.0);
+                ui.text(label, Align::Left, ui.dim(SMALL), title);
+                y += 21.0;
+                for page in pages {
+                    let row = Rect::new(12.0, y, SIDE - 24.0, 32.0);
+                    let (icon, name) = page.label();
+                    let line = ui.line(name, row, Some(icon), name, *page == self.page);
+                    if line.left() {
+                        wanted = Some(*page);
+                    }
+                    y += 33.0;
+                }
+            }
+        } else {
+            let found = pages::search(&self.texts.find);
+            let enter = ui.input.key == Some(Key::Enter);
+            if enter && ui.memory.focus == Some(desktop::ui::id("find")) {
+                wanted = found.first().map(|(page, _)| *page);
+            }
+            for (index, (page, name)) in found.iter().enumerate() {
+                let row = Rect::new(12.0, y, SIDE - 24.0, 34.0);
+                let icon = Some(page.label().0);
+                if ui.line(("found", index), row, icon, name, false).left() {
+                    wanted = Some(*page);
+                }
+                y += 36.0;
+            }
+            if found.is_empty() {
+                let row = Rect::new(24.0, y, SIDE - 40.0, 30.0);
+                let text = t("Nothing found", "Nic nenalezeno");
+                ui.text(row, Align::Left, ui.dim(SMALL), text);
+            }
+        }
+        ui.end_scroll(y + 6.0);
+        if let Some(page) = wanted {
+            self.texts.find.clear();
+            self.open_page(page);
+        }
+    }
+
+    /// The file was changed, by the taskbar or by hand.
+    fn read_config(&mut self) {
+        match Config::read() {
+            Ok(Some(config)) if config != self.config => {
+                let old = std::mem::replace(&mut self.config, config);
+                self.texts = Texts::new(&self.config);
+                self.config_changed(&old);
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("The settings have a mistake: {err}"),
+        }
+    }
+
+    fn config_changed(&mut self, old: &Config) {
+        self.needs_draw = true;
+        let new = &self.config;
+        if new.language != old.language {
+            lang::set(new.language);
+            self.window.set_title(t("Settings", "Nastavení"));
+        }
+        let Some(painter) = &mut self.painter else {
+            return;
+        };
+        if new.look.font != old.look.font
+            && let Ok(fonts) = Fonts::new(&new.look.font)
+        {
+            painter.fonts = fonts;
+        }
+        if new.look.icon_theme != old.look.icon_theme {
+            painter.icons = Icons::new(&new.look.icon_theme);
+        }
+        if new.look.dark != old.look.dark || new.look.accent != old.look.accent {
+            painter.icons.clear();
+        }
+    }
+
+    fn key(&mut self, event: &KeyEvent) {
+        let (key, text) = key(event, self.control);
+        if key.is_some() || !text.is_empty() {
+            self.run(Input {
+                key,
+                text,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+impl WindowHandler for Settings {
+    fn request_close(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        // Nobody said that the new arrangement of the displays is fine.
+        self.undo_displays();
+        let _ = conn.flush();
+        self.closed = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        let (width, height) = configure.new_size;
+        let size = |new: Option<std::num::NonZeroU32>, old: u32, default: u32| match (new, old) {
+            (Some(new), _) => new.get(),
+            (None, 0) => default,
+            (None, old) => old,
+        };
+        self.size = (
+            size(width, self.size.0, SIZE.0),
+            size(height, self.size.1, SIZE.1),
+        );
+        self.needs_draw = true;
+    }
+}
+
+impl PointerHandler for Settings {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if event.surface != *self.window.wl_surface() {
+                continue;
+            }
+            if let PointerEventKind::Enter { serial } = event.kind
+                && let Some((_, Some(cursor))) = &self.mouse
+            {
+                cursor.set_shape(serial, Shape::Default);
+            }
+            let position = match event.kind {
+                PointerEventKind::Leave { .. } => None,
+                _ => Some((event.position.0 as f32, event.position.1 as f32)),
+            };
+            self.needs_draw |= self.memory.move_mouse(position);
+            let mut input = Input::default();
+            match &event.kind {
+                PointerEventKind::Press { button: code, .. } => input.press = button(*code),
+                PointerEventKind::Release { button: code, .. } => input.release = button(*code),
+                PointerEventKind::Axis { vertical, .. } => input.scroll = scroll(vertical),
+                _ => continue,
+            }
+            if input.press.is_some() || input.release.is_some() || input.scroll != 0.0 {
+                self.run(input);
+            }
+        }
+    }
+}
+
+impl KeyboardHandler for Settings {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        _: u32,
+    ) {
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key(&event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key(&event);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.control = modifiers.ctrl;
+    }
+}
+
+impl CompositorHandler for Settings {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        scale: i32,
+    ) {
+        self.scale = scale.max(1) as f32;
+        self.needs_draw = true;
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
+    }
+}
+
+impl SeatHandler for Settings {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer if self.mouse.is_none() => {
+                if let Ok(pointer) = self.seats.get_pointer(qh, &seat) {
+                    let shapes = self.cursor_shapes.as_ref();
+                    let cursor = shapes.map(|shapes| shapes.get_shape_device(&pointer, qh));
+                    self.mouse = Some((pointer, cursor));
+                }
+            }
+            Capability::Keyboard if self.keyboard.is_none() => {
+                let repeat =
+                    Box::new(|settings: &mut Settings, _: &WlKeyboard, event| settings.key(&event));
+                let events = self.events.clone();
+                let seats = &mut self.seats;
+                self.keyboard = seats
+                    .get_keyboard_with_repeat(qh, &seat, None, events, repeat)
+                    .ok();
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer => {
+                if let Some((pointer, cursor)) = self.mouse.take() {
+                    if let Some(cursor) = cursor {
+                        cursor.destroy();
+                    }
+                    pointer.release();
+                }
+                self.needs_draw |= self.memory.move_mouse(None);
+            }
+            Capability::Keyboard => {
+                if let Some(keyboard) = self.keyboard.take() {
+                    keyboard.release();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+}
+
+impl OutputHandler for Settings {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+}
+
+impl ShmHandler for Settings {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Settings {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(Settings);
+delegate_output!(Settings);
+delegate_shm!(Settings);
+delegate_seat!(Settings);
+delegate_pointer!(Settings);
+delegate_keyboard!(Settings);
+delegate_xdg_shell!(Settings);
+delegate_xdg_window!(Settings);
+delegate_registry!(Settings);

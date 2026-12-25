@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Puts settings below each other: a text on the left, a control on the right.
+//!
+//! Rows that follow each other share one card. `title`, `text` and `close` end
+//! a card, the next row starts a new one.
+
+use desktop::{
+    canvas::Rect,
+    lang::t,
+    panels::{self, Place},
+    system::Status,
+    ui::{Align, Key, Kind, Response, SMALL, TEXT, Ui},
+};
+
+use crate::pages::Page;
+
+pub struct Rows {
+    pub x: f32,
+    pub width: f32,
+    pub y: f32,
+    page: Page,
+    /// Where the current card starts.
+    card: Option<f32>,
+    /// How many cards there were.
+    count: usize,
+}
+
+const ROW: f32 = 52.0;
+/// Between the edge of a card and what is on it.
+pub const PAD: f32 = 18.0;
+
+impl Rows {
+    pub fn new(page: Page, x: f32, width: f32, y: f32) -> Self {
+        Rows {
+            x,
+            width,
+            y,
+            page,
+            card: None,
+            count: 0,
+        }
+    }
+
+    /// Goes on with the card, or starts one. Returns where its content is.
+    pub fn open(&mut self, ui: &mut Ui) -> Place {
+        let place = Place {
+            x: self.x + PAD,
+            width: self.width - 2.0 * PAD,
+        };
+        if self.card.is_none() {
+            // The card is as high as it was the last time. If that's wrong, it
+            // is drawn again before anybody sees it.
+            let height = ui.memory_number(("card", self.page, self.count));
+            let card = Rect::new(self.x, self.y, self.width, height);
+            let radius = ui.theme.corners * 1.25;
+            ui.fill(card, radius, ui.theme.card);
+            self.card = Some(self.y);
+        }
+        place
+    }
+
+    /// A thin line, if there is something above it on the same card.
+    fn divide(&mut self, ui: &mut Ui) -> Place {
+        let first = self.card.is_none_or(|start| start == self.y);
+        let place = self.open(ui);
+        if !first {
+            let line = Rect::new(place.x, self.y, place.width, 1.0);
+            ui.fill(line, 0.0, ui.theme.border);
+        }
+        place
+    }
+
+    pub fn close(&mut self, ui: &mut Ui) {
+        if let Some(start) = self.card.take() {
+            ui.remember_number(("card", self.page, self.count), self.y - start);
+            self.count += 1;
+            self.y += 14.0;
+        }
+    }
+
+    pub fn title(&mut self, ui: &mut Ui, text: &str) {
+        self.close(ui);
+        self.y += 8.0;
+        let area = Rect::new(self.x + 2.0, self.y, self.width, 22.0);
+        let style = ui.bold(TEXT);
+        ui.text(area, Align::Left, style, text);
+        self.y += 30.0;
+    }
+
+    pub fn text(&mut self, ui: &mut Ui, text: &str) {
+        self.close(ui);
+        let style = ui.dim(TEXT);
+        self.y += ui.paragraph(self.x + 2.0, self.y, self.width, style, text) + 8.0;
+    }
+
+    /// Something the user has to correct.
+    pub fn problem(&mut self, ui: &mut Ui, text: &str) {
+        self.close(ui);
+        let mut style = ui.dim(TEXT);
+        style.color = panels::BAD;
+        self.y += ui.paragraph(self.x + 2.0, self.y, self.width, style, text) + 14.0;
+    }
+
+    /// Returns the area for the control.
+    pub fn row(&mut self, ui: &mut Ui, text: &str, help: &str, width: f32) -> Rect {
+        let place = self.divide(ui);
+        let width = width.min(place.width * 0.75);
+        let label = Rect::new(place.x, self.y, place.width - width - 12.0, ROW);
+        if help.is_empty() {
+            ui.text(label, Align::Left, ui.style(TEXT), text);
+        } else {
+            let half = |y: f32| Rect::new(label.x, self.y + y, label.w, 20.0);
+            ui.text(half(7.0), Align::Left, ui.style(TEXT), text);
+            ui.text(half(26.0), Align::Left, ui.dim(SMALL), help);
+        }
+        let right = place.x + place.width;
+        let area = Rect::new(right - width, self.y + 10.0, width, ROW - 20.0);
+        self.y += ROW;
+        area
+    }
+
+    /// A row that is one large button.
+    pub fn line(&mut self, ui: &mut Ui, name: &str, icon: &'static str, help: &str) -> Response {
+        let place = self.divide(ui);
+        let area = Rect::new(self.x, self.y, self.width, ROW);
+        let response = ui.touch(("row", name), area);
+        ui.highlight(area.inset(5.0), ui.radius(), response);
+        let (_, middle) = area.middle();
+        ui.icon(icon, (place.x + 8.0, middle), 16.0, ui.theme.text);
+        let label = Rect::new(place.x + 30.0, self.y, place.width - 30.0, ROW);
+        ui.text(label, Align::Left, ui.style(TEXT), name);
+        ui.text(label, Align::Right, ui.dim(TEXT), help);
+        self.y += ROW;
+        response
+    }
+
+    pub fn switch(&mut self, ui: &mut Ui, text: &str, help: &str, on: &mut bool) -> bool {
+        let area = self.row(ui, text, help, 40.0);
+        ui.switch(("switch", text), area.right(), area.middle().1, on)
+    }
+
+    pub fn choices(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        help: &str,
+        labels: &[&str],
+        chosen: &mut usize,
+    ) -> bool {
+        let longest = (labels.iter())
+            .map(|label| ui.text_width(label, ui.style(TEXT)))
+            .fold(0.0, f32::max);
+        let width = (longest + 28.0) * labels.len() as f32;
+        let area = self.row(ui, text, help, width);
+        ui.choices(("choices", text), area, labels, chosen)
+    }
+
+    /// Many choices, in a list that opens with a click.
+    pub fn select(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        labels: &[String],
+        chosen: &mut usize,
+    ) -> bool {
+        self.select_with(ui, text, "", labels, chosen)
+    }
+
+    pub fn select_with(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        help: &str,
+        labels: &[String],
+        chosen: &mut usize,
+    ) -> bool {
+        let area = self.row(ui, text, help, 230.0);
+        let name = ("select", text);
+        let open = ui.flag(name);
+        let response = ui.touch(name, area);
+        ui.fill(area, ui.radius(), ui.theme.control);
+        ui.highlight(area, ui.radius(), response);
+        let label = Rect::new(area.x + 12.0, area.y, area.w - 40.0, area.h);
+        let current = labels.get(*chosen).map_or("", String::as_str);
+        ui.text(label, Align::Left, ui.style(TEXT), current);
+        let arrow = (area.right() - 16.0, area.middle().1);
+        let icon = if open { "up" } else { "down" };
+        ui.icon(icon, arrow, 12.0, ui.theme.text_dim);
+        if response.left() {
+            ui.set_flag(name, !open);
+        }
+        if !open {
+            return false;
+        }
+        let mut changed = false;
+        for (index, label) in labels.iter().enumerate() {
+            let line = Rect::new(area.x, self.y, area.w, 30.0);
+            if (ui.line((name, index), line, None, label, index == *chosen)).left() {
+                changed = *chosen != index;
+                *chosen = index;
+                ui.set_flag(name, false);
+            }
+            self.y += 31.0;
+        }
+        self.y += 8.0;
+        changed
+    }
+
+    pub fn slider(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        (from, to): (f32, f32),
+        step: f32,
+        value: &mut f32,
+    ) {
+        let shown = match step < 1.0 {
+            true => format!("{} %", (*value * 100.0).round()),
+            false => format!("{}", value.round()),
+        };
+        self.slider_with(ui, text, (from, to), step, value, &shown);
+    }
+
+    /// `shown` is what stands next to the slider.
+    pub fn slider_with(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        (from, to): (f32, f32),
+        step: f32,
+        value: &mut f32,
+        shown: &str,
+    ) {
+        let area = self.row(ui, text, "", 280.0);
+        let mut position = (*value - from) / (to - from);
+        let bar = Rect::new(area.x, area.y, area.w - 60.0, area.h);
+        if ui.slider(("slider", text), bar, &mut position) {
+            let new = from + position * (to - from);
+            *value = (new / step).round() * step;
+        }
+        ui.text(area, Align::Right, ui.style(TEXT), shown);
+    }
+
+    /// A text field that is used when Enter is pressed.
+    pub fn field(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        help: &str,
+        hint: &str,
+        value: &mut String,
+    ) -> bool {
+        self.input(ui, text, help, hint, value, false);
+        let focused = ui.memory.focus == Some(desktop::ui::id(("field", text)));
+        focused && ui.input.key == Some(Key::Enter) && !value.trim().is_empty()
+    }
+
+    /// A text field. Tells whether the text changed.
+    pub fn input(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        help: &str,
+        hint: &str,
+        value: &mut String,
+        secret: bool,
+    ) -> bool {
+        let area = self.row(ui, text, help, 240.0);
+        ui.field(("field", text), area, value, hint, secret, false)
+    }
+
+    pub fn button(&mut self, ui: &mut Ui, text: &str, help: &str, label: &str) -> bool {
+        let width = ui.text_width(label, ui.style(TEXT)) + 32.0;
+        let area = self.row(ui, text, help, width);
+        ui.button(("button", text), area, label, Kind::Normal)
+    }
+
+    /// Buttons next to each other, on the right. Returns the one that was used.
+    pub fn buttons(&mut self, ui: &mut Ui, text: &str, buttons: &[(&str, Kind)]) -> Option<usize> {
+        let widths: Vec<f32> = (buttons.iter())
+            .map(|(label, _)| ui.text_width(label, ui.style(TEXT)) + 32.0)
+            .collect();
+        let all = widths.iter().sum::<f32>() + 8.0 * (widths.len() - 1) as f32;
+        let area = self.row(ui, text, "", all);
+        let mut x = area.x;
+        let mut used = None;
+        for (index, ((label, kind), width)) in buttons.iter().zip(widths).enumerate() {
+            let button = Rect::new(x, area.y, width, area.h);
+            if ui.button(("buttons", text, index), button, label, *kind) {
+                used = Some(index);
+            }
+            x += width + 8.0;
+        }
+        used
+    }
+
+    /// Something that is running, or went wrong.
+    pub fn message(&mut self, ui: &mut Ui, status: &Status) {
+        if status.busy.is_none() && status.error.is_none() {
+            return;
+        }
+        self.close(ui);
+        let place = Place {
+            x: self.x + 2.0,
+            width: self.width,
+        };
+        self.y = panels::message(ui, place, self.y, status);
+    }
+
+    /// Controls that the taskbar has as well, on their own card.
+    pub fn panel(&mut self, ui: &mut Ui, draw: impl FnOnce(&mut Ui, Place, f32) -> f32) {
+        self.close(ui);
+        let place = self.open(ui);
+        self.y = draw(ui, place, self.y + 14.0) + 8.0;
+        self.close(ui);
+    }
+
+    /// A field to search in a long list. Returns the line that was clicked.
+    pub fn search(
+        &mut self,
+        ui: &mut Ui,
+        text: &mut String,
+        hint: &str,
+        lines: &[(String, String)],
+    ) -> Option<String> {
+        let place = self.divide(ui);
+        let area = Rect::new(place.x, self.y + 10.0, place.width, 34.0);
+        ui.field(("search", hint), area, text, hint, false, false);
+        self.y += 54.0;
+        let wanted = plain(text);
+        if wanted.is_empty() {
+            return None;
+        }
+        let found = lines
+            .iter()
+            .filter(|(code, name)| plain(name).contains(&wanted) || plain(code).contains(&wanted));
+        let mut clicked = None;
+        let mut count = 0;
+        for (code, name) in found.take(8) {
+            let row = Rect::new(place.x, self.y, place.width, 32.0);
+            let line = ui.line(("found", hint, code), row, Some("plus"), name, false);
+            if line.left() {
+                clicked = Some(code.clone());
+            }
+            let part = Rect::new(row.x, row.y, row.w - 12.0, row.h);
+            if name != code {
+                ui.text(part, Align::Right, ui.dim(SMALL), code);
+            }
+            self.y += 34.0;
+            count += 1;
+        }
+        if count == 0 {
+            let row = Rect::new(place.x, self.y, place.width, 24.0);
+            let text = t("Nothing found", "Nic nenalezeno");
+            ui.text(row, Align::Left, ui.dim(TEXT), text);
+            self.y += 28.0;
+        }
+        self.y += 8.0;
+        if clicked.is_some() {
+            text.clear();
+            ui.memory.again = true;
+        }
+        clicked
+    }
+}
+
+/// For searching: "New York" finds "America/New_York".
+pub fn plain(text: &str) -> String {
+    text.trim().to_lowercase().replace('_', " ")
+}

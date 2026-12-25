@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! All settings. They are saved in ~/.config/desktop/settings.toml, which can
+//! also be edited by hand: the taskbar follows every change right away.
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub language: Language,
+    pub look: Look,
+    pub taskbar: Taskbar,
+    pub start: Start,
+    pub clock: Clock,
+    pub keyboard: Keyboard,
+    pub mouse: Mouse,
+    pub touchpad: Touchpad,
+    pub notifications: Notifications,
+    pub modules: Modules,
+}
+
+/// Which program does what, see `modules.rs`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Modules {
+    pub taskbar: Choice,
+    pub start: Choice,
+    pub notifications: Choice,
+    pub wallpaper: Choice,
+    pub terminal: Choice,
+    pub lock: Choice,
+    pub screenshot: Choice,
+    pub passwords: Choice,
+    /// Commands that start together with the desktop.
+    pub also_start: Vec<String>,
+}
+
+/// In the file it is "default", "off", or a command such as "waybar".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Choice {
+    /// The built-in one, or the first program that is installed.
+    #[default]
+    Default,
+    Off,
+    Run(String),
+}
+
+impl From<String> for Choice {
+    fn from(text: String) -> Self {
+        match text.trim() {
+            "" | "default" => Choice::Default,
+            "off" => Choice::Off,
+            command => Choice::Run(command.into()),
+        }
+    }
+}
+
+impl From<Choice> for String {
+    fn from(choice: Choice) -> Self {
+        match choice {
+            Choice::Default => "default".into(),
+            Choice::Off => "off".into(),
+            Choice::Run(command) => command,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    English,
+    Czech,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub dark: bool,
+    /// Like "#4cc2ff".
+    pub accent: String,
+    /// A picture's path, a color like "#203040", or empty for a color gradient.
+    pub wallpaper: String,
+    pub wallpaper_fit: Fit,
+    pub font: String,
+    pub icon_theme: String,
+    /// How round corners are, in pixels.
+    pub corners: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Covers the screen, cuts off what doesn't fit.
+    #[default]
+    Fill,
+    /// Shows the whole picture.
+    Fit,
+    Stretch,
+    Center,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Taskbar {
+    pub position: Edge,
+    pub length: Length,
+    pub visibility: Visibility,
+    /// A gap around the bar, so that it doesn't touch the edge of the screen.
+    pub floating: bool,
+    /// The width, if the bar is on the side.
+    pub height: f32,
+    pub icon_size: f32,
+    /// From 0.0 (see-through) to 1.0.
+    pub opacity: f32,
+    /// What is on the bar, in this order. For a bar on the side, "left" is the
+    /// top end and "right" is the bottom end.
+    pub left: Vec<Item>,
+    pub middle: Vec<Item>,
+    pub right: Vec<Item>,
+    pub battery_percent: bool,
+    /// Names of files in /usr/share/applications, without ".desktop".
+    pub pinned: Vec<String>,
+
+    // From version 0.2, see `Taskbar::update`.
+    #[serde(skip_serializing)]
+    align: Option<String>,
+    #[serde(skip_serializing)]
+    start_button: Option<bool>,
+    #[serde(skip_serializing)]
+    items: Option<Vec<Item>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl Edge {
+    /// The bar stands upright, its items are below each other.
+    pub fn is_side(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Length {
+    /// As wide as the screen.
+    #[default]
+    Full,
+    /// As wide as what is on the bar.
+    Fit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// Maximized windows end where the bar starts.
+    #[default]
+    Always,
+    /// Maximized windows go below the bar.
+    Above,
+    /// Only while the mouse is at the edge of the screen.
+    Hide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Item {
+    Start,
+    /// Pinned apps and open windows.
+    Windows,
+    /// Background apps, such as Steam or Discord.
+    Apps,
+    Keyboard,
+    Bluetooth,
+    Network,
+    Microphone,
+    Volume,
+    Battery,
+    Clock,
+    Notifications,
+    /// Hides all windows, and brings them back.
+    Desktop,
+    /// An empty place.
+    Space,
+    /// A thin line.
+    Line,
+}
+
+impl Item {
+    pub const ALL: [Item; 14] = [
+        Item::Start,
+        Item::Windows,
+        Item::Apps,
+        Item::Keyboard,
+        Item::Bluetooth,
+        Item::Network,
+        Item::Microphone,
+        Item::Volume,
+        Item::Battery,
+        Item::Clock,
+        Item::Notifications,
+        Item::Desktop,
+        Item::Space,
+        Item::Line,
+    ];
+
+    /// The others can only be on the bar once.
+    pub fn many(self) -> bool {
+        matches!(self, Item::Space | Item::Line)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Zone {
+    Left,
+    Middle,
+    Right,
+}
+
+impl Zone {
+    pub const ALL: [Zone; 3] = [Zone::Left, Zone::Middle, Zone::Right];
+}
+
+/// Where something is on the bar: the zone, and the position in it.
+pub type Spot = (Zone, usize);
+
+impl Taskbar {
+    pub fn zone(&self, zone: Zone) -> &Vec<Item> {
+        match zone {
+            Zone::Left => &self.left,
+            Zone::Middle => &self.middle,
+            Zone::Right => &self.right,
+        }
+    }
+
+    pub fn zone_mut(&mut self, zone: Zone) -> &mut Vec<Item> {
+        match zone {
+            Zone::Left => &mut self.left,
+            Zone::Middle => &mut self.middle,
+            Zone::Right => &mut self.right,
+        }
+    }
+
+    pub fn find(&self, item: Item) -> Option<Spot> {
+        Zone::ALL.into_iter().find_map(|zone| {
+            let index = self.zone(zone).iter().position(|other| *other == item)?;
+            Some((zone, index))
+        })
+    }
+
+    pub fn remove(&mut self, (zone, index): Spot) -> Option<Item> {
+        let items = self.zone_mut(zone);
+        (index < items.len()).then(|| items.remove(index))
+    }
+
+    /// Returns where the item is then.
+    pub fn insert(&mut self, item: Item, (zone, index): Spot) -> Spot {
+        let items = self.zone_mut(zone);
+        let index = index.min(items.len());
+        items.insert(index, item);
+        (zone, index)
+    }
+
+    /// `to` is a spot on the bar as it is before the move.
+    pub fn move_item(&mut self, from: Spot, mut to: Spot) -> Spot {
+        let Some(item) = self.remove(from) else {
+            return from;
+        };
+        if from.0 == to.0 && from.1 < to.1 {
+            to.1 -= 1;
+        }
+        self.insert(item, to)
+    }
+
+    /// The gap around a floating bar.
+    pub fn gap(&self) -> f32 {
+        if self.floating { 8.0 } else { 0.0 }
+    }
+
+    pub fn thickness(&self) -> f32 {
+        self.height.clamp(28.0, 96.0)
+    }
+
+    /// Before version 0.3, only the items on the right side could be moved.
+    fn update(&mut self) {
+        let old_default = [
+            Item::Apps,
+            Item::Keyboard,
+            Item::Network,
+            Item::Microphone,
+            Item::Volume,
+            Item::Battery,
+            Item::Clock,
+        ];
+        if let Some(items) = self.items.take().filter(|items| *items != old_default) {
+            self.right = items;
+        }
+        if self.start_button.take() == Some(false)
+            && let Some(spot) = self.find(Item::Start)
+        {
+            self.remove(spot);
+        }
+        if self.align.take().as_deref() == Some("left") {
+            self.left = std::mem::take(&mut self.middle);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Start {
+    pub layout: Layout,
+    pub columns: u32,
+    pub rows: u32,
+    pub icon_size: f32,
+    pub labels: bool,
+    pub search: bool,
+    /// Show every app right away instead of the pinned ones.
+    pub all_apps: bool,
+    pub user: bool,
+    pub power: bool,
+    pub pinned: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clock {
+    pub hours_24: bool,
+    pub seconds: bool,
+    pub date: bool,
+    /// See https://docs.rs/chrono/latest/chrono/format/strftime
+    pub date_format: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keyboard {
+    /// Like "us", or "cz(qwerty)" for a variant.
+    pub layouts: Vec<String>,
+    /// Extra options, such as "grp:shifts_toggle" (both Shift keys switch).
+    pub options: String,
+    /// Milliseconds until a key that is held down repeats.
+    pub repeat_delay: u32,
+    /// How often it repeats in a second.
+    pub repeat_rate: u32,
+    /// Num Lock is on after starting the desktop.
+    pub num_lock: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mouse {
+    /// From -1.0 (slow) to 1.0 (fast).
+    pub speed: f32,
+    /// Fast movements go further than slow ones.
+    pub acceleration: bool,
+    /// The page follows the wheel like on a phone.
+    pub natural_scroll: bool,
+    pub scroll_speed: f32,
+    pub left_handed: bool,
+    pub pointer_size: u32,
+    /// The pointer grows while the mouse is shaken.
+    pub shake_to_find: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Touchpad {
+    pub enabled: bool,
+    pub off_with_mouse: bool,
+    pub speed: f32,
+    pub acceleration: bool,
+    pub natural_scroll: bool,
+    pub scroll_speed: f32,
+    /// A light touch is a click.
+    pub tap: bool,
+    /// Two fingers are the right button. Otherwise, the bottom right corner is.
+    pub two_finger_click: bool,
+    pub off_while_typing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    /// They only go to the list, except for urgent ones.
+    pub do_not_disturb: bool,
+    /// The same, while a game or a video fills the screen.
+    pub quiet_in_fullscreen: bool,
+    pub corner: Corner,
+    /// How long they are on the screen.
+    pub seconds: f32,
+    /// Every app that has sent one so far.
+    pub apps: Vec<NotifyingApp>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    #[default]
+    BottomRight,
+    TopRight,
+    BottomLeft,
+    TopLeft,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotifyingApp {
+    /// See `App::id`.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub show: Show,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Show {
+    /// On the screen, and in the list.
+    #[default]
+    Always,
+    /// Only in the list.
+    List,
+    Never,
+}
+
+impl Notifications {
+    pub fn show(&self, app: &str) -> Show {
+        let known = self.apps.iter().find(|known| known.id == app);
+        known.map_or(Show::Always, |app| app.show)
+    }
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications {
+            do_not_disturb: false,
+            quiet_in_fullscreen: true,
+            corner: Corner::BottomRight,
+            seconds: 6.0,
+            apps: Vec::new(),
+        }
+    }
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Mouse {
+            speed: 0.0,
+            acceleration: true,
+            natural_scroll: false,
+            scroll_speed: 1.0,
+            left_handed: false,
+            pointer_size: 24,
+            shake_to_find: true,
+        }
+    }
+}
+
+impl Default for Touchpad {
+    fn default() -> Self {
+        Touchpad {
+            enabled: true,
+            off_with_mouse: false,
+            speed: 0.0,
+            acceleration: true,
+            natural_scroll: true,
+            scroll_speed: 1.0,
+            tap: true,
+            two_finger_click: true,
+            off_while_typing: true,
+        }
+    }
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            dark: true,
+            accent: "#4cc2ff".into(),
+            wallpaper: String::new(),
+            wallpaper_fit: Fit::Fill,
+            font: "Noto Sans".into(),
+            icon_theme: "breeze-dark".into(),
+            corners: 8.0,
+        }
+    }
+}
+
+impl Default for Taskbar {
+    fn default() -> Self {
+        Taskbar {
+            position: Edge::Bottom,
+            length: Length::Full,
+            visibility: Visibility::Always,
+            floating: false,
+            height: 48.0,
+            icon_size: 24.0,
+            opacity: 1.0,
+            left: Vec::new(),
+            middle: vec![Item::Start, Item::Windows],
+            right: vec![
+                Item::Apps,
+                Item::Keyboard,
+                Item::Bluetooth,
+                Item::Network,
+                Item::Microphone,
+                Item::Volume,
+                Item::Battery,
+                Item::Clock,
+                Item::Notifications,
+            ],
+            battery_percent: false,
+            // Those that aren't installed don't show up.
+            pinned: ["kitty", "foot", "firefox"].map(String::from).to_vec(),
+            align: None,
+            start_button: None,
+            items: None,
+        }
+    }
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Start {
+            layout: Layout::Grid,
+            columns: 6,
+            rows: 3,
+            icon_size: 32.0,
+            labels: true,
+            search: true,
+            all_apps: false,
+            user: true,
+            power: true,
+            pinned: [
+                "kitty",
+                "foot",
+                "firefox",
+                "steam",
+                "discord",
+                crate::apps::SETTINGS_ID,
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Clock {
+            hours_24: true,
+            seconds: false,
+            date: true,
+            date_format: "%d.%m.%Y".into(),
+        }
+    }
+}
+
+impl Default for Keyboard {
+    fn default() -> Self {
+        Keyboard {
+            layouts: vec!["us".into()],
+            options: String::new(),
+            repeat_delay: 600,
+            repeat_rate: 25,
+            num_lock: false,
+        }
+    }
+}
+
+impl Clock {
+    pub fn time_format(&self) -> &'static str {
+        match (self.hours_24, self.seconds) {
+            (true, false) => "%H:%M",
+            (true, true) => "%H:%M:%S",
+            (false, false) => "%-I:%M %p",
+            (false, true) => "%-I:%M:%S %p",
+        }
+    }
+}
+
+/// ~/.config, or where the user moved it.
+pub fn config_home() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(env::home_dir()?.join(".config")))
+        .unwrap_or_else(|| "/tmp".into())
+}
+
+pub fn folder() -> PathBuf {
+    config_home().join("desktop")
+}
+
+pub fn file() -> PathBuf {
+    folder().join("settings.toml")
+}
+
+impl Config {
+    /// Reads the settings. `None` if there are none yet.
+    pub fn read() -> io::Result<Option<Self>> {
+        let text = match fs::read_to_string(file()) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        parse(&text).map(Some).map_err(io::Error::other)
+    }
+
+    /// Reads the settings when a program starts.
+    pub fn load() -> Self {
+        match Self::read() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                let mut config = Config {
+                    keyboard: system_keyboard(),
+                    ..Default::default()
+                };
+                if env::var("LANG").is_ok_and(|lang| lang.starts_with("cs")) {
+                    config.language = Language::Czech;
+                }
+                config.save();
+                config
+            }
+            Err(err) => {
+                // Keep a file with a mistake, it may have been edited by hand.
+                eprintln!("{} has a mistake: {err}", file().display());
+                let _ = fs::copy(file(), folder().join("settings.toml.broken"));
+                Config::default()
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        let result = toml::to_string_pretty(self)
+            .map_err(io::Error::other)
+            .and_then(|text| write(&file(), &text));
+        if let Err(err) = result {
+            eprintln!("Couldn't save the settings: {err}");
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    let mut config: Config = toml::from_str(text)?;
+    config.taskbar.update();
+    Ok(config)
+}
+
+/// Writes a file in one step, so nobody ever reads half of it. Leaves it alone
+/// if it has the right content already.
+pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    if fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}", std::process::id()));
+    fs::write(&temporary, text)?;
+    fs::rename(&temporary, path)
+}
+
+/// The keyboard layouts that were chosen when Linux was installed.
+fn system_keyboard() -> Keyboard {
+    let status = crate::system::output("localectl", &["status"]).unwrap_or_default();
+    let get = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(": "))
+            .unwrap_or_default()
+    };
+    let mut variants = get("X11 Variant").split(',');
+    let layouts: Vec<String> = get("X11 Layout")
+        .split(',')
+        .filter(|layout| !layout.is_empty())
+        .map(|layout| match variants.next() {
+            Some(variant) if !variant.is_empty() => format!("{layout}({variant})"),
+            _ => layout.into(),
+        })
+        .collect();
+    if layouts.is_empty() {
+        return Keyboard::default();
+    }
+    Keyboard {
+        layouts,
+        options: get("X11 Options").into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_saving() {
+        let mut config = Config::default();
+        config.taskbar.left = vec![Item::Clock, Item::Space, Item::Space];
+        config.taskbar.visibility = Visibility::Hide;
+        config.look.wallpaper = "/a \"b\".png".into();
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn missing_settings_get_their_default() {
+        let config: Config = toml::from_str("[look]\ndark = false\nunknown = 1").unwrap();
+        assert!(!config.look.dark);
+        assert_eq!(config.look.accent, Look::default().accent);
+        assert_eq!(config.taskbar, Taskbar::default());
+    }
+
+    #[test]
+    fn settings_of_version_0_2_still_work() {
+        let old = "[taskbar]\nalign = \"left\"\nstart_button = false\nheight = 40.0\n\
+                   items = [\"volume\", \"clock\"]";
+        let taskbar = parse(old).unwrap().taskbar;
+        assert_eq!(taskbar.height, 40.0);
+        assert_eq!(taskbar.left, [Item::Windows]);
+        assert!(taskbar.middle.is_empty());
+        assert_eq!(taskbar.right, [Item::Volume, Item::Clock]);
+        // Nothing was changed: use the new default, that has more on it.
+        let old = "[taskbar]\nalign = \"center\"\nstart_button = true\nitems = [\"apps\", \
+                   \"keyboard\", \"network\", \"microphone\", \"volume\", \"battery\", \"clock\"]";
+        assert_eq!(parse(old).unwrap().taskbar, Taskbar::default());
+    }
+
+    #[test]
+    fn notifications_of_an_app() {
+        let text = "[notifications]\ncorner = \"top-left\"\n[[notifications.apps]]\nid = \"a\"\n\
+                    name = \"A\"\n[[notifications.apps]]\nid = \"b\"\nname = \"B\"\nshow = \"never\"";
+        let config = parse(text).unwrap();
+        assert_eq!(config.notifications.corner, Corner::TopLeft);
+        assert!(config.notifications.quiet_in_fullscreen);
+        let show = ["a", "b", "new"].map(|app| config.notifications.show(app));
+        assert_eq!(show, [Show::Always, Show::Never, Show::Always]);
+        let saved = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(parse(&saved).unwrap(), config);
+    }
+
+    #[test]
+    fn moving_items() {
+        let new = || Taskbar {
+            left: vec![Item::Start, Item::Windows, Item::Clock],
+            middle: vec![],
+            ..Default::default()
+        };
+        let mut bar = new();
+        // In front of the clock, so after the windows.
+        assert_eq!(
+            bar.move_item((Zone::Left, 0), (Zone::Left, 2)),
+            (Zone::Left, 1)
+        );
+        assert_eq!(bar.left, [Item::Windows, Item::Start, Item::Clock]);
+        bar = new();
+        assert_eq!(
+            bar.move_item((Zone::Left, 2), (Zone::Left, 0)),
+            (Zone::Left, 0)
+        );
+        assert_eq!(bar.left, [Item::Clock, Item::Start, Item::Windows]);
+        bar = new();
+        assert_eq!(
+            bar.move_item((Zone::Left, 1), (Zone::Middle, 9)),
+            (Zone::Middle, 0)
+        );
+        assert_eq!(bar.find(Item::Windows), Some((Zone::Middle, 0)));
+        // Dropped where it was.
+        bar = new();
+        bar.move_item((Zone::Left, 1), (Zone::Left, 1));
+        bar.move_item((Zone::Left, 1), (Zone::Left, 2));
+        assert_eq!(bar, new());
+    }
+}

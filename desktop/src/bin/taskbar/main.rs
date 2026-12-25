@@ -1,0 +1,1140 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The taskbar, the Start menu and the wallpaper.
+//!
+//! - `bar.rs`: draws the bar
+//! - `buttons.rs`: which app buttons there are and what a click does
+//! - `start.rs`: the Start menu
+//! - `popups.rs`: the other small windows, such as volume or calendar
+//! - `notices.rs`: notifications from apps
+//! - `programs.rs`: runs other programs that replace a part of the desktop
+//! - `wallpaper.rs`: the picture behind all windows
+//! - `commands.rs`: commands for keyboard shortcuts, like `taskbar volume-up`
+//! - `handlers.rs`: receives messages from the window manager (over Wayland)
+//! - this file: keeps everything together
+//!
+//! Nothing runs while nothing changes: it is only drawn again after a change of
+//! the windows, the mouse, the time or the computer's status.
+
+mod bar;
+mod buttons;
+mod commands;
+mod handlers;
+mod notices;
+mod popups;
+mod programs;
+mod start;
+mod wallpaper;
+
+use std::{collections::HashMap, os::fd::OwnedFd, thread, time::Duration};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use cosmic_client_toolkit::{
+    cosmic_protocols::{
+        keyboard_layout::v1::client::zcosmic_keyboard_layout_v1::ZcosmicKeyboardLayoutV1,
+        toplevel_info::v1::client::zcosmic_toplevel_handle_v1::{
+            State as WindowState, ZcosmicToplevelHandleV1 as WindowHandle,
+        },
+    },
+    keyboard_layout::KeyboardLayoutState,
+    toplevel_info::ToplevelInfoState,
+    toplevel_management::ToplevelManagerState,
+    wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as WindowId,
+};
+use desktop::{
+    apps::{self, App},
+    canvas::{Fonts, Rect},
+    config::{self, Config, Edge, Item, Visibility, Zone},
+    cosmic,
+    icons::Icons,
+    lang,
+    modules::Module,
+    panels::{BluetoothState, NetworkState},
+    system::{self, Event, Status, System, locale},
+    theme::Theme,
+    ui::{Input, Memory, Painter, Ui},
+    wayland::{show, watch_config},
+};
+use rustix::io::Errno;
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
+};
+use smithay_client_toolkit::{
+    activation::ActivationState,
+    compositor::{CompositorState, Region},
+    output::OutputState,
+    reexports::{
+        calloop::{
+            EventLoop, Interest, LoopHandle, Mode, PostAction,
+            channel::{Event as ChannelEvent, Sender, channel},
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+        },
+        calloop_wayland_source::WaylandSource,
+        client::{
+            Connection, QueueHandle,
+            globals::registry_queue_init,
+            protocol::{
+                wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer,
+                wl_seat::WlSeat,
+            },
+        },
+        protocols::{
+            wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+            xdg::shell::client::xdg_positioner::{Anchor as Corner, ConstraintAdjustment, Gravity},
+        },
+    },
+    registry::RegistryState,
+    seat::{SeatState, pointer::cursor_shape::CursorShapeManager},
+    shell::{
+        WaylandSurface,
+        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface},
+        xdg::{XdgPositioner, XdgShell, popup::Popup as PopupSurface},
+    },
+    shm::{Shm, slot::SlotPool},
+};
+use tiny_skia::Pixmap;
+
+use crate::{
+    buttons::{Button, Click, Window, buttons},
+    notices::{NoticeWindow, Notices},
+    popups::{Popup, Side},
+    programs::Programs,
+    start::StartMenu,
+};
+
+/// Between the bar and its pop-ups, and between those and the screen's edge.
+const POPUP_GAP: f32 = 8.0;
+
+fn main() -> Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(command) = arguments.first() {
+        return commands::run(command);
+    }
+
+    let connection = Connection::connect_to_env().context("No Wayland desktop is running")?;
+    let (globals, queue) = registry_queue_init::<Taskbar>(&connection)?;
+    let qh = queue.handle();
+    let registry = RegistryState::new(&globals);
+    let mut events = EventLoop::<Taskbar>::try_new()?;
+    let handle = events.handle();
+
+    let config = Config::load();
+    lang::set(config.language);
+    cosmic::apply(&config);
+    let (system, system_events) = System::start(true);
+    let (pictures, finished_pictures) = channel();
+    let (programs, ended_programs) = channel();
+
+    let shm = Shm::bind(&globals, &qh)?;
+    let mut taskbar = Taskbar {
+        compositor: CompositorState::bind(&globals, &qh)?,
+        layer_shell: LayerShell::bind(&globals, &qh)
+            .context("This desktop has no support for taskbars (layer shell)")?,
+        xdg_shell: XdgShell::bind(&globals, &qh)?,
+        windows: ToplevelInfoState::try_new(&registry, &qh)
+            .context("This desktop doesn't tell which windows are open")?,
+        window_manager: ToplevelManagerState::try_new(&registry, &qh)
+            .context("This desktop doesn't let other programs manage windows")?,
+        layout_state: KeyboardLayoutState::new(&registry, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
+        activation: ActivationState::bind(&globals, &qh).ok(),
+        pool: SlotPool::new(4096, &shm)?,
+        shm,
+        registry,
+        qh,
+        events: handle.clone(),
+        painter: Some(Painter {
+            fonts: Fonts::new(&config.look.font)?,
+            icons: Icons::new(&config.look.icon_theme),
+        }),
+        bars: Vec::new(),
+        wallpapers: Vec::new(),
+        pictures,
+        popup: None,
+        notice_window: None,
+        mouse: None,
+        keyboard: None,
+        seat: None,
+        serial: 0,
+        control: false,
+        last_bar: 0,
+        apps: HashMap::new(),
+        app_of_window: HashMap::new(),
+        pinned: Vec::new(),
+        last_used: HashMap::new(),
+        use_count: 0,
+        buttons: Vec::new(),
+        button_areas: Vec::new(),
+        windows_changed: true,
+        status: Status::default(),
+        system,
+        network: NetworkState::default(),
+        bluetooth: BluetoothState::default(),
+        hidden_windows: Vec::new(),
+        start: StartMenu::default(),
+        months: 0,
+        layout: 0,
+        layout_names: locale::keyboard_layouts(),
+        wanted_menu: None,
+        notices: Notices::default(),
+        bell: Rect::default(),
+        programs: Programs::new(programs),
+        config,
+    };
+    taskbar.find_pinned();
+
+    WaylandSource::new(connection, queue)
+        .insert(events.handle())
+        .map_err(|err| err.error)?;
+
+    // This kind of timer follows the computer's clock, also after a sleep.
+    let timer = timerfd_create(
+        TimerfdClockId::Realtime,
+        TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+    )?;
+    taskbar.update_clock(&timer)?;
+    let timer = Generic::new(timer, Interest::READ, Mode::Level);
+    handle
+        .insert_source(timer, |_, timer, taskbar| {
+            // Setting it again also clears the event.
+            taskbar.update_clock(timer)?;
+            Ok(PostAction::Continue)
+        })
+        .map_err(|err| err.error)?;
+
+    handle
+        .insert_source(system_events, |event, _, taskbar| {
+            if let ChannelEvent::Msg(event) = event {
+                taskbar.system_event(event);
+            }
+        })
+        .map_err(|err| err.error)?;
+    handle
+        .insert_source(finished_pictures, |event, _, taskbar| {
+            if let ChannelEvent::Msg((key, picture)) = event {
+                taskbar.show_wallpaper(&key, &picture);
+            }
+        })
+        .map_err(|err| err.error)?;
+    handle
+        .insert_source(ended_programs, |event, _, taskbar| {
+            if let ChannelEvent::Msg(ended) = event {
+                taskbar.program_ended(ended);
+            }
+        })
+        .map_err(|err| err.error)?;
+    if let Err(err) = watch_config(&handle, Taskbar::read_config) {
+        eprintln!("Changes of the settings need a restart: {err}");
+    }
+    if let Err(err) = commands::listen(&handle) {
+        eprintln!("Keyboard shortcuts for the taskbar won't work: {err}");
+    }
+
+    taskbar.update_programs();
+
+    // Runs until the desktop closes.
+    let result = events.run(None, &mut taskbar, Taskbar::refresh);
+    taskbar.programs.stop_all();
+    commands::stop_listening();
+    Ok(result?)
+}
+
+pub struct Taskbar {
+    registry: RegistryState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    xdg_shell: XdgShell,
+    outputs: OutputState,
+    seats: SeatState,
+    shm: Shm,
+    pool: SlotPool,
+    cursor_shapes: Option<CursorShapeManager>,
+    activation: Option<ActivationState>,
+    windows: ToplevelInfoState,
+    window_manager: ToplevelManagerState,
+    layout_state: KeyboardLayoutState,
+    qh: QueueHandle<Self>,
+    events: LoopHandle<'static, Self>,
+    /// It is only taken out while something is drawn.
+    painter: Option<Painter>,
+
+    /// One for each screen, the same goes for the wallpapers.
+    bars: Vec<Bar>,
+    wallpapers: Vec<Wallpaper>,
+    pictures: Sender<(String, Pixmap)>,
+    popup: Option<OpenPopup>,
+    /// Only while there is a notification on the screen.
+    notice_window: Option<NoticeWindow>,
+
+    mouse: Option<Mouse>,
+    keyboard: Option<Keyboard>,
+    seat: Option<WlSeat>,
+    /// The number of the last click or key.
+    serial: u32,
+    /// The Ctrl key is down.
+    control: bool,
+    /// The bar that the mouse was on last.
+    last_bar: usize,
+
+    /// The known apps, by `App::id`.
+    apps: HashMap<String, App>,
+    /// The `App::id` for the name a window gives its app.
+    app_of_window: HashMap<String, String>,
+    pinned: Vec<String>,
+    /// Counts up with each switch to another window.
+    use_count: u64,
+    last_used: HashMap<WindowId, u64>,
+    buttons: Vec<Button<WindowId>>,
+    button_areas: Vec<Rect>,
+    windows_changed: bool,
+
+    config: Config,
+    status: Status,
+    system: System,
+    network: NetworkState,
+    bluetooth: BluetoothState,
+    /// The windows that the button "Show desktop" hid.
+    hidden_windows: Vec<WindowId>,
+    start: StartMenu,
+    /// The month in the calendar, counted from the current one.
+    months: i32,
+    /// The keyboard layout in use, its position in the settings.
+    layout: u32,
+    layout_names: Vec<(String, String)>,
+    /// The menu of a background app that should open when the app sends it.
+    wanted_menu: Option<(String, usize, Rect)>,
+    notices: Notices,
+    /// Where the bell is on the bar.
+    bell: Rect,
+    programs: Programs,
+}
+
+/// Something on the screen that is drawn with `Ui`.
+struct View {
+    memory: Memory,
+    /// Zero until the window manager tells us.
+    size: (f32, f32),
+    scale: f32,
+    needs_draw: bool,
+    /// Drawn, but not on the screen yet.
+    picture: Option<Pixmap>,
+}
+
+struct Bar {
+    output: WlOutput,
+    layer: LayerSurface,
+    view: View,
+    /// The part that reacts to the mouse, see `Taskbar::draw_bar`.
+    panel: Rect,
+    hidden: bool,
+    /// It hides soon, unless the mouse comes back.
+    leaving: bool,
+    /// In front of a window that fills the screen, while a pop-up is open.
+    in_front: bool,
+}
+
+struct Wallpaper {
+    output: WlOutput,
+    layer: LayerSurface,
+    size: (u32, u32),
+    scale: u32,
+    /// Names what is on the screen, see `Taskbar::update_wallpapers`.
+    key: String,
+}
+
+struct OpenPopup {
+    kind: Popup,
+    bar: usize,
+    side: Side,
+    surface: PopupSurface,
+    view: View,
+    /// The part of the surface that isn't see-through.
+    panel: Rect,
+}
+
+struct Mouse {
+    pointer: WlPointer,
+    cursor: Option<WpCursorShapeDeviceV1>,
+}
+
+struct Keyboard {
+    keyboard: WlKeyboard,
+    layout: Option<ZcosmicKeyboardLayoutV1>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Bar(usize),
+    Popup,
+    Notices,
+}
+
+impl View {
+    fn new(size: (f32, f32), scale: f32) -> Self {
+        View {
+            memory: Memory::default(),
+            size,
+            scale,
+            needs_draw: true,
+            picture: None,
+        }
+    }
+}
+
+impl Taskbar {
+    /// Called after every batch of events.
+    fn refresh(&mut self) {
+        if std::mem::take(&mut self.windows_changed) {
+            self.update_buttons();
+        }
+        self.hide_bars();
+        let targets = (0..self.bars.len())
+            .map(Target::Bar)
+            .chain([Target::Popup, Target::Notices]);
+        for target in targets {
+            if self.view(target).is_some_and(|view| view.needs_draw) {
+                self.run(target, Input::default());
+            }
+        }
+        self.show();
+    }
+
+    fn redraw_all(&mut self) {
+        for bar in &mut self.bars {
+            bar.view.needs_draw = true;
+        }
+        if let Some(popup) = &mut self.popup {
+            popup.view.needs_draw = true;
+        }
+        if let Some(window) = &mut self.notice_window {
+            window.view.needs_draw = true;
+        }
+    }
+
+    fn view(&mut self, target: Target) -> Option<&mut View> {
+        match target {
+            Target::Bar(index) => Some(&mut self.bars.get_mut(index)?.view),
+            Target::Popup => Some(&mut self.popup.as_mut()?.view),
+            Target::Notices => Some(&mut self.notice_window.as_mut()?.view),
+        }
+        .filter(|view| view.size.0 > 0.0)
+    }
+
+    /// Draws a bar or the pop-up, and does what the user wants with it.
+    fn run(&mut self, target: Target, mut input: Input) {
+        // Usually once, or twice when the first run changed something.
+        for _ in 0..6 {
+            let Some(view) = self.view(target) else {
+                return;
+            };
+            view.needs_draw = false;
+            let (size, scale) = (view.size, view.scale);
+            let mut memory = std::mem::take(&mut view.memory);
+            let Some(mut painter) = self.painter.take() else {
+                return;
+            };
+            let theme = Theme::new(&self.config);
+            // Not the pop-up itself: a copy would keep it on the screen.
+            let popup = self.popup.as_ref().map(|popup| {
+                let surface = popup.surface.wl_surface().clone();
+                (surface, popup.kind.clone(), popup.side)
+            });
+
+            let mut ui = Ui::new(
+                &mut painter,
+                &mut memory,
+                theme,
+                std::mem::take(&mut input),
+                size,
+                scale,
+            );
+            let mut panel = Rect::default();
+            match (target, &popup) {
+                (Target::Bar(index), _) => panel = self.draw_bar(&mut ui, index),
+                (Target::Popup, Some((_, kind, side))) => {
+                    panel = self.draw_popup(&mut ui, kind, *side);
+                }
+                (Target::Popup, None) => {}
+                (Target::Notices, _) => panel = self.draw_notices(&mut ui),
+            }
+            let picture = ui.finish();
+            self.painter = Some(painter);
+
+            // A click may have closed the pop-up, or opened another one.
+            if target == Target::Popup
+                && self.popup.as_ref().map(|popup| popup.surface.wl_surface())
+                    != popup.as_ref().map(|(surface, ..)| surface)
+            {
+                return;
+            }
+            let Some(view) = self.view(target) else {
+                return;
+            };
+            let again = memory.again;
+            view.memory = memory;
+            view.picture = Some(picture);
+            self.set_panel(target, panel);
+            if !again {
+                return;
+            }
+        }
+    }
+
+    /// Clicks next to the panel should go to the windows below.
+    fn set_panel(&mut self, target: Target, panel: Rect) {
+        let (old, surface) = match target {
+            Target::Bar(index) => {
+                let bar = &mut self.bars[index];
+                (&mut bar.panel, bar.layer.wl_surface())
+            }
+            Target::Popup => match &mut self.popup {
+                Some(popup) => (&mut popup.panel, popup.surface.wl_surface()),
+                None => return,
+            },
+            Target::Notices => match &mut self.notice_window {
+                Some(window) => (&mut window.panel, window.layer.wl_surface()),
+                None => return,
+            },
+        };
+        if *old == panel {
+            return;
+        }
+        *old = panel;
+        if let Ok(region) = Region::new(&self.compositor) {
+            let [x, y, w, h] = [panel.x, panel.y, panel.w, panel.h].map(|value| value as i32);
+            region.add(x, y, w, h);
+            surface.set_input_region(Some(region.wl_region()));
+        }
+    }
+
+    /// Puts what was drawn on the screen.
+    fn show(&mut self) {
+        for index in 0..self.bars.len() {
+            let bar = &mut self.bars[index];
+            if let Some(picture) = bar.view.picture.take() {
+                let surface = bar.layer.wl_surface();
+                show(&mut self.pool, surface, &picture, bar.view.scale);
+                self.tell_button_areas(index);
+            }
+        }
+        if let Some(popup) = &mut self.popup
+            && let Some(picture) = popup.view.picture.take()
+        {
+            let surface = popup.surface.wl_surface();
+            show(&mut self.pool, surface, &picture, popup.view.scale);
+        }
+        if let Some(window) = &mut self.notice_window
+            && let Some(picture) = window.view.picture.take()
+        {
+            let surface = window.layer.wl_surface();
+            show(&mut self.pool, surface, &picture, window.view.scale);
+        }
+    }
+
+    /// Minimized windows shrink into their button.
+    fn tell_button_areas(&self, bar: usize) {
+        let surface = self.bars[bar].layer.wl_surface();
+        for (button, area) in self.buttons.iter().zip(&self.button_areas) {
+            for window in &button.windows {
+                if let Some(handle) = self.handle(&window.id) {
+                    let [x, y, w, h] = [area.x, area.y, area.w, area.h].map(|value| value as i32);
+                    (self.window_manager.manager).set_rectangle(&handle, surface, x, y, w, h);
+                }
+            }
+        }
+    }
+
+    // Windows and apps
+
+    fn find_pinned(&mut self) {
+        self.pinned.clear();
+        for id in &self.config.taskbar.pinned {
+            if let Some(app) = apps::find(id)
+                && !self.pinned.contains(&app.id)
+            {
+                self.pinned.push(app.id.clone());
+                self.apps.insert(app.id.clone(), app);
+            }
+        }
+        self.windows_changed = true;
+    }
+
+    fn update_buttons(&mut self) {
+        let infos: Vec<_> = (self.windows.toplevels())
+            .map(|info| {
+                let active = info.state.contains(&WindowState::Activated);
+                let texts = (info.app_id.clone(), info.title.clone());
+                (info.foreign_toplevel.clone(), texts, active)
+            })
+            .collect();
+
+        let mut windows = Vec::with_capacity(infos.len());
+        for (id, (app_id, title), active) in infos {
+            let was_active = (self.buttons.iter())
+                .flat_map(|button| &button.windows)
+                .any(|window| window.id == id && window.active);
+            if active && !was_active {
+                self.use_count += 1;
+                self.last_used.insert(id.clone(), self.use_count);
+            }
+            windows.push(Window {
+                last_used: self.last_used.get(&id).copied().unwrap_or(0),
+                app: self.app_for(app_id),
+                title,
+                active,
+                id,
+            });
+        }
+
+        let buttons = buttons(&self.pinned, windows);
+        if buttons != self.buttons {
+            self.buttons = buttons;
+            self.redraw_all();
+        }
+    }
+
+    fn app_for(&mut self, app_id: String) -> String {
+        if let Some(id) = self.app_of_window.get(&app_id) {
+            return id.clone();
+        }
+        let app = apps::find(&app_id).unwrap_or_else(|| App::unknown(&app_id));
+        let id = app.id.clone();
+        self.apps.entry(id.clone()).or_insert(app);
+        self.app_of_window.insert(app_id, id.clone());
+        id
+    }
+
+    fn handle(&self, window: &WindowId) -> Option<WindowHandle> {
+        self.windows.info(window)?.cosmic_toplevel.clone()
+    }
+
+    fn click(&self, click: Click<WindowId>, app: &str) {
+        let manager = &self.window_manager.manager;
+        match click {
+            Click::Start => {
+                if let Some(app) = self.apps.get(app) {
+                    app.start();
+                }
+            }
+            Click::Show(window) => {
+                if let (Some(handle), Some(seat)) = (self.handle(&window), &self.seat) {
+                    manager.activate(&handle, seat);
+                }
+            }
+            Click::Minimize(window) => {
+                if let Some(handle) = self.handle(&window) {
+                    manager.set_minimized(&handle);
+                }
+            }
+        }
+    }
+
+    /// Hides all windows. If they are hidden already, brings them back.
+    pub fn show_desktop(&mut self) {
+        let manager = &self.window_manager.manager;
+        let open: Vec<_> = (self.windows.toplevels())
+            .filter(|info| !info.state.contains(&WindowState::Minimized))
+            .map(|info| (info.foreign_toplevel.clone(), info.cosmic_toplevel.clone()))
+            .collect();
+        if !open.is_empty() {
+            self.hidden_windows.clear();
+            for (window, handle) in open {
+                if let Some(handle) = handle {
+                    manager.set_minimized(&handle);
+                    self.hidden_windows.push(window);
+                }
+            }
+            return;
+        }
+        let mut windows = std::mem::take(&mut self.hidden_windows);
+        // The one that was used last ends up on top.
+        windows.sort_by_key(|window| self.last_used.get(window).copied());
+        for window in &windows {
+            if let (Some(handle), Some(seat)) = (self.handle(window), &self.seat) {
+                manager.unset_minimized(&handle);
+                if Some(window) == windows.last() {
+                    manager.activate(&handle, seat);
+                }
+            }
+        }
+    }
+
+    fn close_window(&self, window: &WindowId) {
+        if let Some(handle) = self.handle(window) {
+            self.window_manager.manager.close(&handle);
+        }
+    }
+
+    // Status and settings
+
+    fn update_clock(&mut self, timer: &OwnedFd) -> std::io::Result<()> {
+        for bar in &mut self.bars {
+            bar.view.needs_draw = true;
+        }
+        if let Some(popup) = self.popup.as_mut()
+            && matches!(popup.kind, Popup::Calendar | Popup::Notifications)
+        {
+            popup.view.needs_draw = true;
+        }
+        if let Some(window) = &mut self.notice_window {
+            window.view.needs_draw = true;
+        }
+        let step = if self.config.clock.seconds { 1 } else { 60 };
+        // CANCEL_ON_SET: also wake up when the clock jumps, because someone
+        // changed it or the computer was asleep.
+        let flags = TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET;
+        loop {
+            let time = Itimerspec {
+                it_interval: Timespec::default(),
+                it_value: Timespec {
+                    tv_sec: (Utc::now().timestamp() / step + 1) * step,
+                    tv_nsec: 0,
+                },
+            };
+            match timerfd_settime(timer, flags, &time) {
+                // Not a failure: this is how we are told about a jump. The
+                // next minute is somewhere else now, so set it again.
+                Err(Errno::CANCELED) => {}
+                result => return Ok(result.map(|_| ())?),
+            }
+        }
+    }
+
+    fn system_event(&mut self, event: Event) {
+        if let Event::Notification(message) = event {
+            return self.notice_message(message);
+        }
+        let menu = matches!(event, Event::TrayMenu(_));
+        self.status.apply(event);
+        if menu
+            && !self.status.tray_menu.is_empty()
+            && let Some((key, bar, area)) = self.wanted_menu.take()
+            && self.status.tray.iter().any(|item| item.key() == key)
+        {
+            self.open_popup(Popup::Tray(key), bar, area);
+        }
+        self.redraw_all();
+    }
+
+    pub fn change_config(&mut self, change: impl FnOnce(&mut Config)) {
+        let mut config = self.config.clone();
+        change(&mut config);
+        config.save();
+        self.use_config(config);
+    }
+
+    /// The file was changed, by the Settings app or by hand.
+    fn read_config(&mut self) {
+        match Config::read() {
+            Ok(Some(config)) => self.use_config(config),
+            Ok(None) => {}
+            Err(err) => eprintln!("The settings have a mistake: {err}"),
+        }
+    }
+
+    fn use_config(&mut self, config: Config) {
+        if config == self.config {
+            return;
+        }
+        let old = std::mem::replace(&mut self.config, config);
+        let new = &self.config;
+        lang::set(new.language);
+        cosmic::apply(new);
+        if let Some(painter) = &mut self.painter {
+            if new.look.font != old.look.font {
+                match Fonts::new(&new.look.font) {
+                    Ok(fonts) => painter.fonts = fonts,
+                    Err(err) => eprintln!("Couldn't use the font {}: {err}", new.look.font),
+                }
+            }
+            if new.look.icon_theme != old.look.icon_theme {
+                painter.icons = Icons::new(&new.look.icon_theme);
+            }
+            if new.look.dark != old.look.dark || new.look.accent != old.look.accent {
+                painter.icons.clear();
+            }
+        }
+        let place = |config: &config::Taskbar| {
+            let size = (config.thickness(), config.gap());
+            (config.position, size, config.visibility)
+        };
+        if place(&new.taskbar) != place(&old.taskbar) {
+            self.move_bars();
+        }
+        if self.config.notifications.corner != old.notifications.corner {
+            // It opens again in the right place.
+            self.notice_window = None;
+            self.notices_changed();
+        }
+        if self.config.taskbar.pinned != old.taskbar.pinned {
+            self.find_pinned();
+        }
+        self.update_wallpapers();
+        if self.config.modules != old.modules || self.config.look.wallpaper != old.look.wallpaper {
+            self.programs.try_again();
+            self.update_programs();
+        }
+        self.redraw_all();
+    }
+
+    fn set_layout(&mut self, layout: u32) {
+        if let Some(Keyboard {
+            layout: Some(control),
+            ..
+        }) = &self.keyboard
+        {
+            control.set_group(layout);
+        }
+    }
+
+    fn command(&mut self, command: &str) {
+        match command {
+            "start" => {
+                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                self.toggle_start(bar, Rect::new(6.0, 0.0, 40.0, 40.0));
+            }
+            "next-layout" => {
+                let count = self.config.keyboard.layouts.len().max(1) as u32;
+                self.set_layout((self.layout + 1) % count);
+            }
+            "notifications" if !self.is_built_in(Module::Notifications) => {}
+            "notifications" => {
+                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                self.unhide(bar);
+                let bell = self.config.taskbar.find(Item::Notifications);
+                let area = match bell.filter(|_| self.is_built_in(Module::Taskbar)) {
+                    Some(_) => self.bell,
+                    // Without a bell, it opens at the end of the bar.
+                    None => {
+                        let size = self.bars.get(bar).map_or((0.0, 0.0), |bar| bar.view.size);
+                        Rect::new(size.0, size.1, 0.0, 0.0)
+                    }
+                };
+                self.toggle(Popup::Notifications, bar, area);
+            }
+            "do-not-disturb" => self.change_do_not_disturb(),
+            "brightness" => self.system.read_brightness(),
+            _ => eprintln!("Unknown command: {command}"),
+        }
+    }
+
+    // Bars and wallpapers
+
+    fn place_bar(&self, layer: &LayerSurface) {
+        let taskbar = &self.config.taskbar;
+        // The gap below a floating bar belongs to it, so that a click at the
+        // edge of the screen still hits a button.
+        let shown = self.is_built_in(Module::Taskbar);
+        let height = match shown {
+            true => (taskbar.thickness() + taskbar.gap()) as u32,
+            false => 1,
+        };
+        // It is as long as the edge it is at. Zero means: from end to end.
+        let (edge, size) = match taskbar.position {
+            Edge::Bottom => (Anchor::BOTTOM, (0, height)),
+            Edge::Top => (Anchor::TOP, (0, height)),
+            Edge::Left => (Anchor::LEFT, (height, 0)),
+            Edge::Right => (Anchor::RIGHT, (height, 0)),
+        };
+        layer.set_anchor(match taskbar.position.is_side() {
+            true => edge | Anchor::TOP | Anchor::BOTTOM,
+            false => edge | Anchor::LEFT | Anchor::RIGHT,
+        });
+        layer.set_size(size.0, size.1);
+        layer.set_exclusive_zone(match taskbar.visibility {
+            // Maximized windows end where the bar starts.
+            Visibility::Always if shown => height as i32,
+            _ => 0,
+        });
+    }
+
+    pub fn move_bars(&mut self) {
+        self.close_popup();
+        for bar in &self.bars {
+            self.place_bar(&bar.layer);
+            bar.layer.commit();
+        }
+        // It opens again in the right place.
+        self.notice_window = None;
+        self.notices_changed();
+    }
+
+    /// With "hide automatically", a bar goes away a moment after the mouse.
+    fn hide_bars(&mut self) {
+        let hides =
+            self.config.taskbar.visibility == Visibility::Hide && self.is_built_in(Module::Taskbar);
+        let popup = self.popup.as_ref().map(|popup| popup.bar);
+        for index in 0..self.bars.len() {
+            let bar = &mut self.bars[index];
+            let needed = !hides || bar.view.memory.mouse.is_some() || popup == Some(index);
+            if needed {
+                bar.leaving = false;
+                self.unhide(index);
+            } else if !bar.hidden && !bar.leaving {
+                bar.leaving = true;
+                let layer = bar.layer.clone();
+                let timer = Timer::from_duration(Duration::from_millis(500));
+                let added = self.events.insert_source(timer, move |_, _, taskbar| {
+                    let bar = taskbar.bars.iter_mut().find(|bar| bar.layer == layer);
+                    if let Some(bar) = bar.filter(|bar| bar.leaving) {
+                        bar.leaving = false;
+                        bar.hidden = true;
+                        bar.view.needs_draw = true;
+                    }
+                    TimeoutAction::Drop
+                });
+                if let Err(err) = added {
+                    eprintln!("Couldn't hide the taskbar: {err}");
+                }
+            }
+        }
+    }
+
+    fn unhide(&mut self, bar: usize) {
+        if let Some(bar) = self.bars.get_mut(bar).filter(|bar| bar.hidden) {
+            bar.hidden = false;
+            bar.view.needs_draw = true;
+        }
+    }
+
+    fn add_screen(&mut self, output: WlOutput) {
+        if self.is_built_in(Module::Wallpaper) {
+            self.add_wallpaper(output.clone());
+        }
+        let scale = self.scale_of(&output);
+        let layer = self.create_layer(&output, Layer::Top, "taskbar");
+        self.place_bar(&layer);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        self.bars.push(Bar {
+            output,
+            layer,
+            view: View::new((0.0, 0.0), scale as f32),
+            panel: Rect::default(),
+            hidden: false,
+            leaving: false,
+            in_front: false,
+        });
+    }
+
+    fn scale_of(&self, output: &WlOutput) -> i32 {
+        (self.outputs.info(output)).map_or(1, |info| info.scale_factor.max(1))
+    }
+
+    fn create_layer(&self, output: &WlOutput, layer: Layer, name: &str) -> LayerSurface {
+        let surface = self.compositor.create_surface(&self.qh);
+        let shell = &self.layer_shell;
+        shell.create_layer_surface(&self.qh, surface, layer, Some(name), Some(output))
+    }
+
+    pub fn add_wallpaper(&mut self, output: WlOutput) {
+        let layer = self.create_layer(&output, Layer::Background, "wallpaper");
+        layer.set_anchor(Anchor::all());
+        // Also below the taskbar.
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        self.wallpapers.push(Wallpaper {
+            scale: self.scale_of(&output) as u32,
+            output,
+            layer,
+            size: (0, 0),
+            key: String::new(),
+        });
+    }
+
+    fn update_wallpapers(&mut self) {
+        let look = &self.config.look;
+        for wallpaper in &mut self.wallpapers {
+            let width = wallpaper.size.0 * wallpaper.scale;
+            let height = wallpaper.size.1 * wallpaper.scale;
+            // Everything that changes the picture.
+            let source = match look.wallpaper.as_str() {
+                "" => format!("{} {}", look.dark, look.accent),
+                file => format!("{:?} {file}", look.wallpaper_fit),
+            };
+            let key = format!("{width} {height} {source}");
+            if width == 0 || height == 0 || key == wallpaper.key {
+                continue;
+            }
+            wallpaper.key = key.clone();
+            let (look, pictures) = (look.clone(), self.pictures.clone());
+            thread::spawn(move || {
+                if let Some(picture) = wallpaper::draw(&look, width, height) {
+                    let _ = pictures.send((key, picture));
+                }
+            });
+        }
+    }
+
+    fn show_wallpaper(&mut self, key: &str, picture: &Pixmap) {
+        for wallpaper in &self.wallpapers {
+            // It may be outdated already.
+            if wallpaper.key != key {
+                continue;
+            }
+            // The picture needs much memory. Its own pool gives that back.
+            match SlotPool::new(picture.data().len(), &self.shm) {
+                Ok(mut pool) => {
+                    let surface = wallpaper.layer.wl_surface();
+                    show(&mut pool, surface, picture, wallpaper.scale as f32);
+                }
+                Err(err) => eprintln!("Couldn't show the wallpaper: {err}"),
+            }
+        }
+    }
+
+    // Pop-ups
+
+    pub fn is_open(&self, kind: &Popup) -> bool {
+        self.popup.as_ref().is_some_and(|popup| popup.kind == *kind)
+    }
+
+    pub fn close_popup(&mut self) {
+        self.popup = None;
+        for bar in self.bars.iter_mut().filter(|bar| bar.in_front) {
+            bar.in_front = false;
+            bar.layer.set_layer(Layer::Top);
+            bar.layer.commit();
+        }
+        self.wanted_menu = None;
+        self.redraw_all();
+    }
+
+    /// `area` is the button that the pop-up belongs to.
+    pub fn toggle(&mut self, kind: Popup, bar: usize, area: Rect) {
+        let was_open = self.is_open(&kind);
+        self.close_popup();
+        if !was_open {
+            self.open_popup(kind, bar, area);
+        }
+    }
+
+    fn open_popup(&mut self, kind: Popup, bar: usize, area: Rect) {
+        self.close_popup();
+        let mut width = self.popup_width(&kind);
+        // A full screen window covers the bar and its pop-ups.
+        if self.is_fullscreen()
+            && let Some(bar) = self.bars.get_mut(bar)
+        {
+            bar.in_front = true;
+            bar.layer.set_layer(Layer::Overlay);
+            bar.layer.commit();
+        }
+        let Some((parent, seat)) = self.bars.get(bar).zip(self.seat.clone()) else {
+            return;
+        };
+        let (bar_width, bar_height) = parent.view.size;
+        let scale = parent.view.scale;
+        let edge = self.config.taskbar.position;
+        let (screen_width, screen_height) = (self.outputs.info(&parent.output))
+            .and_then(|info| info.logical_size)
+            .map_or((1280.0, 720.0), |(width, height)| {
+                (width as f32, height as f32)
+            });
+
+        // Along the bar: menus open where their button is, Start as well or in
+        // the middle of the screen.
+        let long = if edge.is_side() {
+            bar_height
+        } else {
+            bar_width
+        };
+        let start = self.config.taskbar.find(Item::Start);
+        let middle = match kind {
+            Popup::Start => match start.map(|(zone, _)| zone) {
+                Some(Zone::Left) => 0.0,
+                Some(Zone::Right) => long,
+                _ => long / 2.0,
+            },
+            _ if edge.is_side() => area.middle().1,
+            _ => area.middle().0,
+        };
+
+        let Ok(position) = XdgPositioner::new(&self.xdg_shell) else {
+            return;
+        };
+        let (height, side);
+        if edge.is_side() {
+            // Its surface is as high as the screen, see `draw_popup`.
+            width = width.min(screen_width - bar_width - 2.0 * POPUP_GAP);
+            height = (screen_height - 2.0 * POPUP_GAP).max(100.0);
+            side = Side::Beside(middle - POPUP_GAP);
+            position.set_anchor_rect(0, 0, bar_width as i32, bar_height as i32);
+            let (anchor, gravity, offset) = match edge {
+                Edge::Right => (Corner::Left, Gravity::Left, -POPUP_GAP),
+                _ => (Corner::Right, Gravity::Right, POPUP_GAP),
+            };
+            position.set_anchor(anchor);
+            position.set_gravity(gravity);
+            position.set_offset(offset as i32, 0);
+        } else {
+            width = width.min(bar_width);
+            height = (screen_height - bar_height - 2.0 * POPUP_GAP).clamp(100.0, 800.0);
+            let space = (bar_width - width).max(0.0);
+            let gap = POPUP_GAP.min(space / 2.0);
+            let x = (middle - width / 2.0).clamp(gap, space - gap);
+            position.set_anchor_rect((x + width / 2.0) as i32, 0, 1, bar_height as i32);
+            position.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+            let (anchor, gravity, offset);
+            (side, anchor, gravity, offset) = match edge {
+                Edge::Top => (Side::Below, Corner::Bottom, Gravity::Bottom, POPUP_GAP),
+                _ => (Side::Above, Corner::Top, Gravity::Top, -POPUP_GAP),
+            };
+            position.set_anchor(anchor);
+            position.set_gravity(gravity);
+            position.set_offset(0, offset as i32);
+        }
+        position.set_size(width as i32, height as i32);
+
+        let surface = self.compositor.create_surface(&self.qh);
+        let surface =
+            PopupSurface::from_surface(None, &position, &self.qh, surface, &self.xdg_shell);
+        let surface = match surface {
+            Ok(surface) => surface,
+            Err(err) => return eprintln!("Couldn't open a pop-up: {err}"),
+        };
+        parent.layer.get_popup(surface.xdg_popup());
+        // It gets the keyboard, and closes with a click somewhere else.
+        surface.xdg_popup().grab(&seat, self.serial);
+        surface.wl_surface().commit();
+
+        self.status.error = None;
+        match &kind {
+            Popup::Start => self.start = StartMenu::open(self.config.start.all_apps),
+            Popup::Network => {
+                self.network = NetworkState::default();
+                self.system.read_network(true);
+            }
+            Popup::Bluetooth => {
+                self.bluetooth = BluetoothState::default();
+                self.system.read_bluetooth();
+            }
+            Popup::Power => self.system.read_brightness(),
+            Popup::Calendar => self.months = 0,
+            Popup::Notifications => self.see_notices(),
+            _ => {}
+        }
+        self.popup = Some(OpenPopup {
+            kind,
+            bar,
+            side,
+            surface,
+            // The size stays zero until the window manager is ready for it.
+            view: View::new((0.0, 0.0), scale),
+            panel: Rect::default(),
+        });
+    }
+}
+
+/// Only for `commands.rs`.
+fn change_brightness(by: f32) {
+    if let Some(brightness) = system::power::brightness() {
+        system::power::set_brightness(brightness + by);
+    }
+}

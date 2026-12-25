@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Messages from the window manager.
+
+use cosmic_client_toolkit::{
+    cosmic_protocols::{
+        keyboard_layout::v1::client::zcosmic_keyboard_layout_v1::ZcosmicKeyboardLayoutV1,
+        toplevel_management::v1::client::zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1 as ManagerCapability,
+    },
+    keyboard_layout::KeyboardLayoutHandler,
+    toplevel_info::{ToplevelInfoHandler, ToplevelInfoState},
+    toplevel_management::{ToplevelManagerHandler, ToplevelManagerState},
+    wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as WindowId,
+};
+use desktop::{
+    ui::{Input, Key},
+    wayland::{button, key, scroll},
+};
+use smithay_client_toolkit::{
+    compositor::CompositorHandler,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup, delegate_xdg_shell,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        client::{
+            Connection, QueueHandle, WEnum,
+            protocol::{
+                wl_keyboard::WlKeyboard,
+                wl_output::{Transform, WlOutput},
+                wl_pointer::WlPointer,
+                wl_seat::WlSeat,
+                wl_surface::WlSurface,
+            },
+        },
+        protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+    },
+    shell::{
+        WaylandSurface,
+        wlr_layer::{LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        xdg::{
+            popup::{Popup as PopupSurface, PopupConfigure, PopupHandler},
+            window::{Window, WindowConfigure, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler},
+};
+
+use crate::{Keyboard, Mouse, Target, Taskbar, popups::Popup};
+
+impl Taskbar {
+    fn target(&self, surface: &WlSurface) -> Option<Target> {
+        if (self.popup.as_ref()).is_some_and(|popup| popup.surface.wl_surface() == surface) {
+            return Some(Target::Popup);
+        }
+        if (self.notice_window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface)
+        {
+            return Some(Target::Notices);
+        }
+        let bar = (self.bars.iter()).position(|bar| bar.layer.wl_surface() == surface)?;
+        Some(Target::Bar(bar))
+    }
+
+    fn remove_output(&mut self, gone: impl Fn(&WlOutput, &LayerSurface) -> bool) {
+        let popup_bar = self.popup.as_ref().map(|popup| popup.bar);
+        if popup_bar.is_some_and(|bar| gone(&self.bars[bar].output, &self.bars[bar].layer)) {
+            self.close_popup();
+        }
+        let count = self.bars.len();
+        self.bars.retain(|bar| !gone(&bar.output, &bar.layer));
+        if self.bars.len() != count {
+            // The pop-up knows its bar by the position in the list.
+            self.close_popup();
+        }
+        let window = self.notice_window.as_ref();
+        if window.is_some_and(|window| gone(&window.output, &window.layer)) {
+            // It opens again on another screen.
+            self.notice_window = None;
+            if !self.bars.is_empty() {
+                self.notices_changed();
+            }
+        }
+        self.wallpapers
+            .retain(|wallpaper| !gone(&wallpaper.output, &wallpaper.layer));
+    }
+
+    fn key(&mut self, event: &KeyEvent) {
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        if event.keysym == Keysym::Escape && popup.kind != Popup::Start {
+            return self.close_popup();
+        }
+        let (key, text) = key(event, self.control);
+        if key.is_some() || !text.is_empty() {
+            let input = Input {
+                key,
+                text,
+                ..Default::default()
+            };
+            self.run(Target::Popup, input);
+        }
+        if key == Some(Key::Escape) {
+            self.redraw_all();
+        }
+    }
+}
+
+impl PointerHandler for Taskbar {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if let PointerEventKind::Enter { serial } = event.kind
+                && let Some(cursor) = self.mouse.as_ref().and_then(|mouse| mouse.cursor.as_ref())
+            {
+                cursor.set_shape(serial, Shape::Default);
+            }
+            if let PointerEventKind::Press { serial, .. } = event.kind {
+                self.serial = serial;
+            }
+            let Some(target) = self.target(&event.surface) else {
+                // A click on the wallpaper.
+                if matches!(event.kind, PointerEventKind::Press { .. }) {
+                    self.close_popup();
+                }
+                continue;
+            };
+            if let Target::Bar(index) = target {
+                self.last_bar = index;
+            }
+            let Some(view) = self.view(target) else {
+                continue;
+            };
+            let position = match event.kind {
+                PointerEventKind::Leave { .. } => None,
+                _ => Some((event.position.0 as f32, event.position.1 as f32)),
+            };
+            view.needs_draw |= view.memory.move_mouse(position);
+            if target == Target::Notices {
+                self.hold_notices(position.is_some());
+            }
+
+            let mut input = Input::default();
+            match &event.kind {
+                PointerEventKind::Press { button: code, .. } => input.press = button(*code),
+                PointerEventKind::Release { button: code, .. } => input.release = button(*code),
+                PointerEventKind::Axis { vertical, .. } => input.scroll = scroll(vertical),
+                _ => continue,
+            }
+            if input.press.is_some() || input.release.is_some() || input.scroll != 0.0 {
+                self.run(target, input);
+            }
+        }
+    }
+}
+
+impl KeyboardHandler for Taskbar {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        serial: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        self.serial = serial;
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        _: u32,
+    ) {
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.serial = serial;
+        self.key(&event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key(&event);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.control = modifiers.ctrl;
+    }
+}
+
+impl KeyboardLayoutHandler for Taskbar {
+    fn group(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &ZcosmicKeyboardLayoutV1,
+        group: u32,
+    ) {
+        if self.layout != group {
+            self.layout = group;
+            self.redraw_all();
+        }
+    }
+}
+
+impl PopupHandler for Taskbar {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &PopupSurface,
+        configure: PopupConfigure,
+    ) {
+        if let Some(popup) = &mut self.popup
+            && popup.surface == *surface
+        {
+            popup.view.size = (configure.width as f32, configure.height as f32);
+            popup.view.needs_draw = true;
+        }
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &PopupSurface) {
+        if (self.popup.as_ref()).is_some_and(|popup| popup.surface == *surface) {
+            self.close_popup();
+        }
+    }
+}
+
+/// The library wants this, but the taskbar has no normal windows.
+impl WindowHandler for Taskbar {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        _: WindowConfigure,
+        _: u32,
+    ) {
+    }
+}
+
+impl ToplevelInfoHandler for Taskbar {
+    fn toplevel_info_state(&mut self) -> &mut ToplevelInfoState {
+        &mut self.windows
+    }
+
+    fn new_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WindowId) {
+        self.windows_changed = true;
+    }
+
+    fn update_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WindowId) {
+        self.windows_changed = true;
+    }
+
+    fn toplevel_closed(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &WindowId) {
+        self.windows_changed = true;
+        self.last_used.remove(window);
+        if let Some(handle) = self.handle(window) {
+            handle.destroy();
+        }
+        window.destroy();
+    }
+}
+
+impl ToplevelManagerHandler for Taskbar {
+    fn toplevel_manager_state(&mut self) -> &mut ToplevelManagerState {
+        &mut self.window_manager
+    }
+
+    fn capabilities(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: Vec<WEnum<ManagerCapability>>,
+    ) {
+    }
+}
+
+impl LayerShellHandler for Taskbar {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, closed: &LayerSurface) {
+        self.remove_output(|_, layer| layer == closed);
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        let (width, height) = configure.new_size;
+        if let Some(bar) = self.bars.iter_mut().find(|bar| bar.layer == *layer) {
+            bar.view.size = (width as f32, height as f32);
+            bar.view.needs_draw = true;
+        }
+        if let Some(window) = self.notice_window.as_mut()
+            && window.layer == *layer
+        {
+            window.view.size = (width as f32, height as f32);
+            window.view.needs_draw = true;
+        }
+        let wallpaper = (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer == *layer);
+        if let Some(wallpaper) = wallpaper {
+            wallpaper.size = (width, height);
+            self.update_wallpapers();
+        }
+    }
+}
+
+impl OutputHandler for Taskbar {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        self.add_screen(output);
+    }
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, gone: WlOutput) {
+        self.remove_output(|output, _| *output == gone);
+    }
+}
+
+impl CompositorHandler for Taskbar {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &WlSurface,
+        scale: i32,
+    ) {
+        let scale = scale.max(1);
+        let wallpaper =
+            (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer.wl_surface() == surface);
+        if let Some(wallpaper) = wallpaper {
+            wallpaper.scale = scale as u32;
+            self.update_wallpapers();
+        } else if let Some(target) = self.target(surface) {
+            let view = match target {
+                Target::Bar(index) => Some(&mut self.bars[index].view),
+                Target::Popup => self.popup.as_mut().map(|popup| &mut popup.view),
+                Target::Notices => self.notice_window.as_mut().map(|window| &mut window.view),
+            };
+            if let Some(view) = view {
+                view.scale = scale as f32;
+                view.needs_draw = true;
+            }
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
+    }
+}
+
+impl SeatHandler for Taskbar {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer if self.mouse.is_none() => {
+                let Ok(pointer) = self.seats.get_pointer(qh, &seat) else {
+                    return;
+                };
+                let shapes = self.cursor_shapes.as_ref();
+                let cursor = shapes.map(|shapes| shapes.get_shape_device(&pointer, qh));
+                self.mouse = Some(Mouse { cursor, pointer });
+            }
+            Capability::Keyboard if self.keyboard.is_none() => {
+                let repeat = Box::new(|taskbar: &mut Taskbar, _: &WlKeyboard, event| {
+                    taskbar.key(&event);
+                });
+                let events = self.events.clone();
+                let keyboard = self
+                    .seats
+                    .get_keyboard_with_repeat(qh, &seat, None, events, repeat);
+                let Ok(keyboard) = keyboard else {
+                    return;
+                };
+                self.keyboard = Some(Keyboard {
+                    layout: self.layout_state.get_keyboard_layout(&keyboard, qh),
+                    keyboard,
+                });
+            }
+            _ => return,
+        }
+        self.seat = Some(seat);
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        if self.seat.as_ref() != Some(&seat) {
+            return;
+        }
+        match capability {
+            Capability::Pointer => {
+                if let Some(mouse) = self.mouse.take() {
+                    if let Some(cursor) = mouse.cursor {
+                        cursor.destroy();
+                    }
+                    mouse.pointer.release();
+                }
+                for bar in &mut self.bars {
+                    bar.view.needs_draw |= bar.view.memory.move_mouse(None);
+                }
+            }
+            Capability::Keyboard => {
+                if let Some(keyboard) = self.keyboard.take() {
+                    if let Some(layout) = keyboard.layout {
+                        layout.destroy();
+                    }
+                    keyboard.keyboard.release();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, conn: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        self.remove_capability(conn, qh, seat.clone(), Capability::Pointer);
+        self.remove_capability(conn, qh, seat.clone(), Capability::Keyboard);
+        if self.seat.as_ref() == Some(&seat) {
+            self.seat = None;
+        }
+    }
+}
+
+impl ShmHandler for Taskbar {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Taskbar {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(Taskbar);
+delegate_output!(Taskbar);
+delegate_shm!(Taskbar);
+delegate_seat!(Taskbar);
+delegate_pointer!(Taskbar);
+delegate_keyboard!(Taskbar);
+delegate_layer!(Taskbar);
+delegate_xdg_shell!(Taskbar);
+delegate_xdg_popup!(Taskbar);
+delegate_registry!(Taskbar);
+cosmic_client_toolkit::delegate_toplevel_info!(Taskbar);
+cosmic_client_toolkit::delegate_toplevel_manager!(Taskbar);
+cosmic_client_toolkit::delegate_keyboard_layout!(Taskbar);

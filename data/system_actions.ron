@@ -1,0 +1,18 @@
+// The commands for the shortcuts that are called System(...) in keybindings.ron
+{
+    Launcher: "taskbar start",
+    AppLibrary: "taskbar start",
+    InputSourceSwitch: "taskbar next-layout",
+    VolumeRaise: "taskbar volume-up",
+    VolumeLower: "taskbar volume-down",
+    Mute: "taskbar mute",
+    MuteMic: "taskbar mute-mic",
+    BrightnessUp: "taskbar brightness-up",
+    BrightnessDown: "taskbar brightness-down",
+    // The programs for these can be chosen in Settings, on the page "Modules".
+    Terminal: "taskbar terminal",
+    LockScreen: "taskbar lock",
+    Screenshot: "taskbar screenshot",
+    WebBrowser: "xdg-open https://",
+    HomeFolder: "xdg-open \"$HOME\"",
+}
