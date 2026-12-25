@@ -13,7 +13,7 @@ use desktop::{
     panels::{battery_icon, microphone_icon, volume_icon},
     system::{audio::Which, locale::short_layout},
     theme::with_opacity,
-    ui::{Align, Button, SMALL, Ui},
+    ui::{Align, Button, SMALL, Ui, WHEEL_STEP},
 };
 
 use crate::{Taskbar, buttons::Click, popups::Popup};
@@ -296,8 +296,8 @@ impl Taskbar {
                 // The wheel changes the volume, the middle button mutes.
                 let over = ui.memory.mouse.is_some_and(|mouse| touch.contains(mouse));
                 if over && ui.input.scroll != 0.0 && !sound.devices.is_empty() {
-                    let step = -0.02 * ui.input.scroll.signum();
-                    sound.volume = (sound.volume + step).clamp(0.0, 1.0);
+                    let steps = std::mem::take(&mut ui.input.scroll) / WHEEL_STEP;
+                    sound.volume = (sound.volume - 0.02 * steps).clamp(0.0, 1.0);
                     self.system.set_volume(which, sound.volume);
                 }
                 if clicked == Some(Button::Middle) {
@@ -422,7 +422,7 @@ impl Taskbar {
         }
         ui.highlight(square, ui.radius(), response);
         let size = self.config.taskbar.icon_size * 0.8;
-        ui.icon("start", square.middle(), size, ui.theme.accent);
+        ui.logo(&self.config.taskbar, square.middle(), size);
         if response.left() {
             self.toggle_start(slot.bar, slot.touch);
         } else if response.right() {

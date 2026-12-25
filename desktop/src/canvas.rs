@@ -10,7 +10,8 @@ use std::{collections::HashMap, fs::File, process::Command};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
 use tiny_skia::{
-    FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Stroke, Transform,
+    ColorU8, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Stroke,
+    Transform,
 };
 
 use crate::theme::Color;
@@ -82,6 +83,26 @@ impl Canvas {
         )
     }
 
+    /// A copy of a part, to draw on it without touching the rest.
+    pub fn cut(&self, area: Rect) -> Canvas {
+        let mut part = Canvas::new(area, self.scale);
+        let (x, y) = self.place(area.x, area.y);
+        copy(&self.image, (x, y), &mut part.image, (0, 0));
+        part
+    }
+
+    /// Puts a part back that came from `cut`.
+    pub fn put(&mut self, part: &Canvas) {
+        let place = self.place(part.origin.0, part.origin.1);
+        copy(&part.image, (0, 0), &mut self.image, place);
+    }
+
+    /// The pixel at a position.
+    fn place(&self, x: f32, y: f32) -> (i32, i32) {
+        let place = |value: f32, origin: f32| ((value - origin) * self.scale).round() as i32;
+        (place(x, self.origin.0), place(y, self.origin.1))
+    }
+
     fn transform(&self) -> Transform {
         Transform::from_translate(-self.origin.0, -self.origin.1).post_scale(self.scale, self.scale)
     }
@@ -95,10 +116,59 @@ impl Canvas {
         if color[3] == 0 || !self.is_visible(area) {
             return;
         }
-        if let Some(path) = rounded(area, radius) {
+        // The middle of a large area has no round corners. Filling it row by
+        // row is much faster than drawing a shape.
+        let radius = radius.min(area.w / 2.0).min(area.h / 2.0).max(0.0);
+        if color[3] == 255 && area.w >= 64.0 && area.h - 2.0 * radius >= 16.0 && self.fits(area) {
+            let end = (radius * self.scale).ceil() / self.scale;
+            self.fill_rows(
+                Rect::new(area.x, area.y + end, area.w, area.h - 2.0 * end),
+                color,
+            );
+            if end > 0.0 {
+                let top = Rect { h: end, ..area };
+                let bottom = Rect::new(area.x, area.bottom() - end, area.w, end);
+                self.fill_shape(top, [radius, 0.0], color);
+                self.fill_shape(bottom, [0.0, radius], color);
+            }
+            return;
+        }
+        self.fill_shape(area, [radius; 2], color);
+    }
+
+    fn fill_shape(&mut self, area: Rect, corners: [f32; 2], color: Color) {
+        if !self.is_visible(area) {
+            return;
+        }
+        if let Some(path) = rounded(area, corners) {
             let transform = self.transform();
             self.image
                 .fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+        }
+    }
+
+    /// Whether the edges are exactly between two pixels.
+    fn fits(&self, area: Rect) -> bool {
+        let exact = |value: f32, origin: f32| {
+            let pixels = (value - origin) * self.scale;
+            (pixels - pixels.round()).abs() < 0.01
+        };
+        exact(area.x, self.origin.0)
+            && exact(area.right(), self.origin.0)
+            && exact(area.y, self.origin.1)
+            && exact(area.bottom(), self.origin.1)
+    }
+
+    fn fill_rows(&mut self, area: Rect, [red, green, blue, _]: Color) {
+        let (width, height) = (self.image.width() as i32, self.image.height() as i32);
+        let (left, top) = self.place(area.x, area.y);
+        let (right, bottom) = self.place(area.right(), area.bottom());
+        let [left, right] = [left, right].map(|x| x.clamp(0, width) as usize);
+        let color = ColorU8::from_rgba(red, green, blue, 255).premultiply();
+        let pixels = self.image.pixels_mut();
+        for y in top.clamp(0, height)..bottom.clamp(0, height) {
+            let row = y as usize * width as usize;
+            pixels[row + left..row + right].fill(color);
         }
     }
 
@@ -108,7 +178,7 @@ impl Canvas {
             return;
         }
         let half = width / 2.0;
-        if let Some(path) = rounded(area.inset(half), (radius - half).max(0.0)) {
+        if let Some(path) = rounded(area.inset(half), [(radius - half).max(0.0); 2]) {
             let stroke = Stroke {
                 width,
                 ..Default::default()
@@ -121,6 +191,9 @@ impl Canvas {
 
     /// Draws a picture as large as `area`.
     pub fn photo(&mut self, area: Rect, picture: PixmapRef) {
+        if !self.is_visible(area) {
+            return;
+        }
         let (width, height) = (picture.width() as f32, picture.height() as f32);
         let transform = self
             .transform()
@@ -136,10 +209,10 @@ impl Canvas {
 
     /// Draws a picture that has the right size for this screen already.
     pub fn picture(&mut self, x: f32, y: f32, picture: PixmapRef) {
-        let place = |value: f32, origin: f32| ((value - origin) * self.scale).round() as i32;
+        let (x, y) = self.place(x, y);
         self.image.draw_pixmap(
-            place(x, self.origin.0),
-            place(y, self.origin.1),
+            x,
+            y,
             picture,
             &PixmapPaint::default(),
             Transform::identity(),
@@ -187,27 +260,54 @@ fn paint([red, green, blue, opacity]: Color) -> Paint<'static> {
     paint
 }
 
-fn rounded(area: Rect, radius: f32) -> Option<tiny_skia::Path> {
+/// Copies as much of a picture as fits into another one. `from` and `to` are the
+/// positions of the same pixel in both.
+fn copy(source: &Pixmap, from: (i32, i32), target: &mut Pixmap, to: (i32, i32)) {
+    let size = |picture: &Pixmap| (picture.width() as i32, picture.height() as i32);
+    let ((from_w, from_h), (to_w, to_h)) = (size(source), size(target));
+    // Nothing is copied from or to a place outside of a picture.
+    let (skip_x, skip_y) = ((-from.0.min(to.0)).max(0), (-from.1.min(to.1)).max(0));
+    let (from, to) = (
+        (from.0 + skip_x, from.1 + skip_y),
+        (to.0 + skip_x, to.1 + skip_y),
+    );
+    let width = (from_w - from.0).min(to_w - to.0);
+    let height = (from_h - from.1).min(to_h - to.1);
+    if width <= 0 {
+        return;
+    }
+    for y in 0..height {
+        let start = |row_width: i32, (x, top): (i32, i32)| ((top + y) * row_width + x) as usize;
+        let (from, to) = (start(from_w, from), start(to_w, to));
+        let row = &source.pixels()[from..from + width as usize];
+        target.pixels_mut()[to..to + width as usize].copy_from_slice(row);
+    }
+}
+
+/// `corners` are how round the upper and the lower ones are.
+fn rounded(area: Rect, corners: [f32; 2]) -> Option<tiny_skia::Path> {
     let Rect { x, y, w, h } = area;
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let r = radius.min(w / 2.0).min(h / 2.0);
+    // Both share the height, unless only one end is round.
+    let most = if corners.contains(&0.0) { h } else { h / 2.0 };
+    let [r, s] = corners.map(|radius| radius.min(w / 2.0).min(most));
     let mut path = PathBuilder::new();
-    if r <= 0.0 {
+    if r <= 0.0 && s <= 0.0 {
         path.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
         return path.finish();
     }
     let (right, bottom) = (x + w, y + h);
     // How far the control points of a curve are from the corner of a circle.
-    let k = r * 0.4477;
+    let [k, l] = [r, s].map(|radius| radius * 0.4477);
     path.move_to(x + r, y);
     path.line_to(right - r, y);
     path.cubic_to(right - k, y, right, y + k, right, y + r);
-    path.line_to(right, bottom - r);
-    path.cubic_to(right, bottom - k, right - k, bottom, right - r, bottom);
-    path.line_to(x + r, bottom);
-    path.cubic_to(x + k, bottom, x, bottom - k, x, bottom - r);
+    path.line_to(right, bottom - s);
+    path.cubic_to(right, bottom - l, right - l, bottom, right - s, bottom);
+    path.line_to(x + s, bottom);
+    path.cubic_to(x + l, bottom, x, bottom - l, x, bottom - s);
     path.line_to(x, y + r);
     path.cubic_to(x, y + k, x + k, y, x + r, y);
     path.close();
@@ -418,6 +518,50 @@ mod tests {
         assert_eq!(fonts.wrap_all("a b", style, 100.0), ["a b"]);
         // Not even one character fits, but it has to end.
         assert_eq!(fonts.wrap_all("abc", style, 1.0), ["a", "b", "c"]);
+    }
+
+    /// Large areas are filled in another way, which has to look the same.
+    #[test]
+    fn large_areas() {
+        let color = [200, 100, 50, 255];
+        for (scale, radius) in [(1.0, 0.0), (1.0, 8.0), (2.0, 8.0), (1.5, 6.0), (1.0, 300.0)] {
+            let whole = Rect::new(0.0, 0.0, 120.0, 100.0);
+            for area in [
+                Rect::new(10.0, 10.0, 80.0, 60.0),
+                Rect::new(-10.0, -20.0, 100.0, 200.0),
+            ] {
+                let mut fast = Canvas::new(whole, scale);
+                fast.fill(area, radius, color);
+                let mut slow = Canvas::new(whole, scale);
+                slow.fill_shape(area, [radius; 2], color);
+                for (a, b) in fast.image.data().iter().zip(slow.image.data()) {
+                    assert!(a.abs_diff(*b) <= 3, "{scale} {radius} {area:?}: {a} {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parts() {
+        let mut canvas = Canvas::new(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0);
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        canvas.fill(canvas.area(), 0.0, red);
+        let pixel = |canvas: &Canvas, x: u32, y: u32| {
+            let color = canvas.image.pixel(x, y).unwrap();
+            (color.red(), color.blue())
+        };
+        // Partly outside.
+        let mut part = canvas.cut(Rect::new(10.0, 15.0, 20.0, 20.0));
+        assert_eq!(pixel(&part, 0, 0), (255, 0));
+        part.fill(Rect::new(12.0, 0.0, 30.0, 30.0), 0.0, blue);
+        canvas.put(&part);
+        assert_eq!(pixel(&canvas, 11, 16), (255, 0));
+        assert_eq!(pixel(&canvas, 12, 16), (0, 255));
+        assert_eq!(pixel(&canvas, 12, 14), (255, 0));
+        // Completely outside.
+        let part = canvas.cut(Rect::new(-50.0, -50.0, 20.0, 20.0));
+        canvas.put(&part);
+        assert_eq!(pixel(&canvas, 0, 0), (255, 0));
     }
 }
 

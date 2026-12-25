@@ -9,7 +9,7 @@ use std::{
 };
 
 use resvg::usvg;
-use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{ColorU8, FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::{
     apps::App,
@@ -24,6 +24,10 @@ pub struct Icons {
     pub theme: String,
     /// Finished icons of apps, by app and size.
     apps: HashMap<(String, u32), Pixmap>,
+    /// By the setting, the size and the color.
+    logos: HashMap<(String, u32, Option<Color>), Option<Pixmap>>,
+    /// Of files, by the name of the icon and its size.
+    files: HashMap<(String, u32), Pixmap>,
     lines: HashMap<(&'static str, u32, Color), Pixmap>,
 }
 
@@ -33,6 +37,8 @@ impl Icons {
             theme: theme.into(),
             apps: HashMap::new(),
             lines: HashMap::new(),
+            logos: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 
@@ -47,6 +53,22 @@ impl Icons {
             })
     }
 
+    /// The first of these icons that the theme has. If it has none, our own
+    /// drawing of a file or folder.
+    pub fn file(&mut self, names: &[String], folder: bool, size: u32) -> &Pixmap {
+        let key = names.first().cloned().unwrap_or_default();
+        self.files.entry((key, size)).or_insert_with(|| {
+            let files = names
+                .iter()
+                .filter_map(|name| find(name, &self.theme, size));
+            let icon = files.filter_map(|file| load(&file, size)).next();
+            icon.unwrap_or_else(|| match folder {
+                true => line_icon("folder", size, [0xf5, 0xc2, 0x4c, 0xff]),
+                false => line_icon("file", size, [0xe0, 0xe0, 0xe0, 0xff]),
+            })
+        })
+    }
+
     /// One of the icons in `drawing`.
     pub fn line(&mut self, name: &'static str, size: u32, color: Color) -> &Pixmap {
         self.lines
@@ -54,9 +76,48 @@ impl Icons {
             .or_insert_with(|| line_icon(name, size, color))
     }
 
+    /// See `Taskbar::start_logo`. `None` for the squares, or if there is no such
+    /// picture.
+    pub fn logo(&mut self, logo: &str, size: u32, color: Option<Color>) -> Option<&Pixmap> {
+        let key = (logo.to_string(), size, color);
+        self.logos
+            .entry(key)
+            .or_insert_with(|| {
+                let file = match logo {
+                    "squares" => return None,
+                    "distribution" => find(&distribution("LOGO")?, &self.theme, size)?,
+                    path => path.into(),
+                };
+                let mut logo = load(&file, size)?;
+                if let Some(color) = color {
+                    paint_over(&mut logo, color);
+                }
+                Some(logo)
+            })
+            .as_ref()
+    }
+
     pub fn clear(&mut self) {
+        self.logos.clear();
+        self.files.clear();
         self.apps.clear();
         self.lines.clear();
+    }
+}
+
+/// Something about the Linux that is installed, such as its "NAME" or "LOGO".
+pub fn distribution(what: &str) -> Option<String> {
+    let text = fs::read_to_string("/etc/os-release").ok()?;
+    let value = (text.lines())
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| *name == what)?;
+    Some(value.1.trim_matches(['"', '\'']).to_string())
+}
+
+/// Gives all of a picture one color.
+pub fn paint_over(picture: &mut Pixmap, [red, green, blue, _]: Color) {
+    for pixel in picture.pixels_mut() {
+        *pixel = ColorU8::from_rgba(red, green, blue, pixel.alpha()).premultiply();
     }
 }
 
@@ -68,6 +129,28 @@ fn drawing(name: &str) -> &'static str {
              <rect x='8.5' y='1' width='6.5' height='6.5' rx='1'/>\
              <rect x='1' y='8.5' width='6.5' height='6.5' rx='1'/>\
              <rect x='8.5' y='8.5' width='6.5' height='6.5' rx='1'/></g>"
+        }
+        "terminal" => {
+            "<rect x='1.8' y='2.8' width='12.4' height='10.4' rx='1.5'/><path d='M4.4 6l2.2 2-2.2 2M8.2 10.4h3'/>"
+        }
+        "folder" => {
+            "<path d='M1.8 4.6a1.2 1.2 0 0 1 1.2-1.2h3l1.5 1.7H13a1.2 1.2 0 0 1 1.2 1.2v5.1a1.2 1.2 0 0 1-1.2 1.2H3a1.2 1.2 0 0 1-1.2-1.2z'/>"
+        }
+        "file" => {
+            "<path d='M9.4 1.8H4.6a1.2 1.2 0 0 0-1.2 1.2v10a1.2 1.2 0 0 0 1.2 1.2h6.8a1.2 1.2 0 0 0 1.2-1.2V5z M9.4 1.8V5h3.2'/>"
+        }
+        "files" => {
+            "<rect x='1.8' y='2.8' width='12.4' height='10.4' rx='1.5'/><path d='M6 2.8v10.4M8.4 6h3.4M8.4 9h3.4'/>"
+        }
+        "sort" => {
+            "<rect x='2.2' y='2.2' width='4' height='4' rx='1'/><rect x='2.2' y='9.8' width='4' height='4' rx='1'/><path d='M11.2 2.6v10.6M8.6 10.6l2.6 2.7 2.6-2.7'/>"
+        }
+        "edit" => "<path d='M10.6 2.6l2.8 2.8-7.8 7.8-3.4.6.6-3.4zM9 4.2 11.8 7'/>",
+        "camera" => {
+            "<path d='M2 5V3.2A1.2 1.2 0 0 1 3.2 2H5M11 2h1.8A1.2 1.2 0 0 1 14 3.2V5M14 11v1.8a1.2 1.2 0 0 1-1.2 1.2H11M5 14H3.2A1.2 1.2 0 0 1 2 12.8V11'/><circle cx='8' cy='8' r='2.4'/>"
+        }
+        "menu" => {
+            "<rect x='3' y='1.8' width='10' height='12.4' rx='1.5'/><path d='M5.4 5h5.2M5.4 8h5.2M5.4 11h5.2'/>"
         }
         "search" => "<circle cx='7' cy='7' r='4.5'/><path d='M10.5 10.5 14 14'/>",
         "volume-off" => "<path d='M2 6h2.5L8 3v10L4.5 10H2zM10.5 6.2l3.6 3.6M14.1 6.2l-3.6 3.6'/>",
@@ -248,7 +331,8 @@ pub fn find(icon: &str, theme: &str, size: u32) -> Option<PathBuf> {
                 .with_size(size)
                 .with_theme(theme)
         };
-        (lookup(size).force_svg().find()).or_else(|| lookup(size).find())
+        // The themes have no larger ones, and would return some other icon.
+        (lookup(size.min(64)).force_svg().find()).or_else(|| lookup(size).find())
     };
     std::iter::once(theme)
         .chain(OTHER_THEMES)
@@ -274,7 +358,8 @@ pub fn resize(mut picture: Pixmap, size: u32) -> Option<Pixmap> {
     scaled(&picture, size, size)
 }
 
-fn scaled(picture: &Pixmap, width: u32, height: u32) -> Option<Pixmap> {
+/// The picture as large as possible, in the middle.
+pub fn scaled(picture: &Pixmap, width: u32, height: u32) -> Option<Pixmap> {
     let mut result = Pixmap::new(width, height)?;
     let zoom = (width as f32 / picture.width() as f32).min(height as f32 / picture.height() as f32);
     let transform = Transform::from_scale(zoom, zoom).post_translate(

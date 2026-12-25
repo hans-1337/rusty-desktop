@@ -21,6 +21,7 @@ pub enum Module {
     Notifications,
     Wallpaper,
     Terminal,
+    Files,
     Lock,
     Screenshot,
     /// The window that asks for the administrator's password.
@@ -50,12 +51,13 @@ impl Known {
 }
 
 impl Module {
-    pub const ALL: [Module; 8] = [
+    pub const ALL: [Module; 9] = [
         Module::Taskbar,
         Module::Start,
         Module::Notifications,
         Module::Wallpaper,
         Module::Terminal,
+        Module::Files,
         Module::Lock,
         Module::Screenshot,
         Module::Passwords,
@@ -120,6 +122,19 @@ impl Module {
                     ]
                 }
             }
+            Module::Files => {
+                const {
+                    &[
+                        known("Dolphin", "dolphin"),
+                        known("Nautilus", "nautilus"),
+                        known("Thunar", "thunar"),
+                        known("Nemo", "nemo"),
+                        known("PCManFM-Qt", "pcmanfm-qt"),
+                        known("PCManFM", "pcmanfm"),
+                        known("COSMIC Files", "cosmic-files"),
+                    ]
+                }
+            }
             Module::Lock => {
                 const {
                     &[
@@ -175,6 +190,7 @@ impl Module {
             Module::Notifications => t("Notifications", "Oznámení"),
             Module::Wallpaper => t("Wallpaper", "Tapeta"),
             Module::Terminal => t("Terminal", "Terminál"),
+            Module::Files => t("File manager", "Správce souborů"),
             Module::Lock => t("Lock screen", "Zamykání obrazovky"),
             Module::Screenshot => t("Screenshots", "Snímky obrazovky"),
             Module::Passwords => t("Administrator password", "Heslo správce"),
@@ -196,6 +212,7 @@ impl Module {
             Module::Notifications => &modules.notifications,
             Module::Wallpaper => &modules.wallpaper,
             Module::Terminal => &modules.terminal,
+            Module::Files => &modules.files,
             Module::Lock => &modules.lock,
             Module::Screenshot => &modules.screenshot,
             Module::Passwords => &modules.passwords,
@@ -209,6 +226,7 @@ impl Module {
             Module::Notifications => &mut modules.notifications,
             Module::Wallpaper => &mut modules.wallpaper,
             Module::Terminal => &mut modules.terminal,
+            Module::Files => &mut modules.files,
             Module::Lock => &mut modules.lock,
             Module::Screenshot => &mut modules.screenshot,
             Module::Passwords => &mut modules.passwords,
@@ -272,7 +290,7 @@ fn before_command(terminal: &str) -> Vec<String> {
 }
 
 /// Becomes the program for a module. For the commands `taskbar terminal`,
-/// `taskbar lock` and `taskbar screenshot`.
+/// `taskbar files`, `taskbar lock` and `taskbar screenshot`.
 pub fn become_program(module: Module) -> anyhow::Error {
     let config = Config::load();
     crate::lang::set(config.language);

@@ -10,6 +10,7 @@
 //! Every change is saved right away to ~/.config/desktop/settings.toml. The
 //! taskbar watches that file, so the change can be seen at once.
 
+mod desktop_menu;
 mod devices;
 mod displays;
 mod look;
@@ -135,6 +136,7 @@ fn main() -> Result<()> {
         memory: Memory::default(),
         needs_draw: false,
         picture: None,
+        waiting: false,
         mouse: None,
         keyboard: None,
         control: false,
@@ -152,6 +154,7 @@ fn main() -> Result<()> {
         about: None,
         selected_item: None,
         own_command: None,
+        own_logo: false,
         qh: qh.clone(),
         lists: Lists::default(),
         sender: lists,
@@ -221,12 +224,16 @@ fn main() -> Result<()> {
 
     while !settings.closed {
         events.dispatch(None, &mut settings)?;
+        if settings.waiting {
+            continue;
+        }
         if settings.needs_draw {
             settings.run(Input::default());
         }
         if let Some(picture) = settings.picture.take() {
-            let surface = settings.window.wl_surface();
-            show(&mut settings.pool, surface, &picture, settings.scale);
+            let (pool, surface) = (&mut settings.pool, settings.window.wl_surface());
+            settings.waiting = show(pool, &settings.qh, surface, &picture, settings.scale);
+            settings.needs_draw |= settings.memory.moving;
         }
     }
     Ok(())
@@ -251,6 +258,8 @@ pub struct Settings {
     needs_draw: bool,
     /// Drawn, but not on the screen yet.
     picture: Option<tiny_skia::Pixmap>,
+    /// The screen isn't ready for another picture yet.
+    waiting: bool,
     mouse: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
     keyboard: Option<WlKeyboard>,
     control: bool,
@@ -270,6 +279,8 @@ pub struct Settings {
     selected_item: Option<Spot>,
     /// The module that gets a command typed in by hand.
     own_command: Option<Module>,
+    /// The path of a logo gets typed in.
+    own_logo: bool,
     qh: QueueHandle<Self>,
     lists: Lists,
     sender: Sender<Loaded>,
@@ -315,6 +326,10 @@ pub struct Texts {
     pub time: String,
     /// The search for settings.
     pub find: String,
+    /// The path of a logo, and a command for the desktop's menu.
+    pub logo: String,
+    pub menu_name: String,
+    pub menu_command: String,
 }
 
 impl Texts {
@@ -331,6 +346,12 @@ impl Texts {
             also_start: String::new(),
             time: String::new(),
             find: String::new(),
+            logo: match config.taskbar.start_logo.as_str() {
+                "distribution" | "squares" => String::new(),
+                path => path.into(),
+            },
+            menu_name: String::new(),
+            menu_command: String::new(),
         }
     }
 }
@@ -617,10 +638,14 @@ impl PointerHandler for Settings {
             match &event.kind {
                 PointerEventKind::Press { button: code, .. } => input.press = button(*code),
                 PointerEventKind::Release { button: code, .. } => input.release = button(*code),
-                PointerEventKind::Axis { vertical, .. } => input.scroll = scroll(vertical),
+                PointerEventKind::Axis { vertical, .. } => {
+                    let (pixels, wheel) = scroll(vertical);
+                    self.memory.scroll(pixels, wheel);
+                    self.needs_draw |= pixels != 0.0;
+                }
                 _ => continue,
             }
-            if input.press.is_some() || input.release.is_some() || input.scroll != 0.0 {
+            if input.press.is_some() || input.release.is_some() {
                 self.run(input);
             }
         }
@@ -717,7 +742,10 @@ impl CompositorHandler for Settings {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+    /// The screen is ready for another picture.
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {
+        self.waiting = false;
+    }
 
     fn surface_enter(
         &mut self,

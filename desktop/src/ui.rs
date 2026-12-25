@@ -17,6 +17,7 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    time::Instant,
 };
 
 use tiny_skia::PixmapRef;
@@ -24,6 +25,7 @@ use tiny_skia::PixmapRef;
 use crate::{
     apps::App,
     canvas::{Canvas, Fonts, Rect, Style},
+    config::{LogoColor, Taskbar},
     icons::Icons,
     theme::{Color, Theme, brightness, mix, with_opacity},
 };
@@ -66,6 +68,8 @@ pub struct Input {
     pub release: Option<Button>,
     /// Pixels, positive is down.
     pub scroll: f32,
+    /// It was a mouse wheel, which makes large steps.
+    pub wheel: bool,
     pub key: Option<Key>,
     pub text: String,
 }
@@ -87,8 +91,15 @@ pub struct Memory {
     pub focus: Option<u64>,
     /// The position in the text of that field, counted in characters.
     cursor: usize,
-    /// By scroll area: the position, and the height of its content.
-    scrolls: HashMap<u64, (f32, f32)>,
+    scrolls: HashMap<u64, Scroll>,
+    /// Scrolled since the last run, and whether a wheel did it.
+    scrolled: (f32, bool),
+    /// What is left of it for `Ui::scrolled_steps`.
+    step: f32,
+    /// Something is moving, so it has to be drawn again for the next picture on
+    /// the screen.
+    pub moving: bool,
+    last_run: Option<Instant>,
     /// Tab was pressed: the next text field gets the focus.
     next_field: bool,
     /// Lists that are open, and such.
@@ -100,7 +111,45 @@ pub struct Memory {
     pub height: f32,
 }
 
+/// Where a scroll area is.
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    position: f32,
+    /// Where it is going: a mouse wheel would jump otherwise.
+    target: f32,
+    /// How high the content is.
+    height: f32,
+}
+
+/// How far one step of a mouse wheel goes, in pixels.
+pub const WHEEL_STEP: f32 = 60.0;
+
+impl Scroll {
+    /// Never above the start or below the end of the content.
+    fn limit(&mut self, area_height: f32) {
+        let end = (self.height - area_height).max(0.0);
+        self.position = self.position.clamp(0.0, end);
+        self.target = self.target.clamp(0.0, end);
+    }
+
+    /// Gets closer to the target, fast at first. Tells whether it is still on the way.
+    fn advance(&mut self, seconds: f32) -> bool {
+        self.position += (self.target - self.position) * (1.0 - (-seconds / 0.045).exp());
+        if (self.target - self.position).abs() < 0.5 {
+            self.position = self.target;
+        }
+        self.position != self.target
+    }
+}
+
 impl Memory {
+    /// Scrolling only counts here until the next run. A touchpad does it more
+    /// often than the screen can show.
+    pub fn scroll(&mut self, pixels: f32, wheel: bool) {
+        self.scrolled.0 += pixels;
+        self.scrolled.1 = wheel;
+    }
+
     fn at_mouse(&self) -> Option<u64> {
         let mouse = self.mouse?;
         let below = |(_, area): &&(u64, Rect)| area.contains(mouse);
@@ -173,9 +222,11 @@ pub struct Ui<'a> {
     pub memory: &'a mut Memory,
     pub theme: Theme,
     pub input: Input,
+    /// Since the last run, if something is moving.
+    seconds: f32,
     canvas: Canvas,
-    /// The canvases below the current scroll area.
-    below: Vec<(u64, Rect, Canvas)>,
+    /// The canvases below the current scroll area, and where its content starts.
+    below: Vec<(u64, Rect, f32, Canvas)>,
     controls: Vec<(u64, Rect)>,
 }
 
@@ -191,10 +242,19 @@ impl<'a> Ui<'a> {
         painter: &'a mut Painter,
         memory: &'a mut Memory,
         theme: Theme,
-        input: Input,
+        mut input: Input,
         (width, height): (f32, f32),
         scale: f32,
     ) -> Self {
+        let now = Instant::now();
+        let last = memory.last_run.replace(now).filter(|_| memory.moving);
+        let seconds = last.map_or(1.0 / 60.0, |last| (now - last).as_secs_f32().min(0.05));
+        memory.moving = false;
+        let (scrolled, wheel) = std::mem::take(&mut memory.scrolled);
+        if scrolled != 0.0 {
+            input.scroll += scrolled;
+            input.wheel = wheel;
+        }
         memory.again = false;
         memory.hovered = memory.at_mouse();
         if let Some(button) = input.press {
@@ -208,6 +268,7 @@ impl<'a> Ui<'a> {
             memory,
             theme,
             input,
+            seconds,
             canvas: Canvas::new(Rect::new(0.0, 0.0, width, height), scale),
             below: Vec::new(),
             controls: Vec::new(),
@@ -222,7 +283,9 @@ impl<'a> Ui<'a> {
         }
         // Something else may be below the mouse now.
         if self.memory.at_mouse() != self.memory.hovered {
-            self.memory.again = true;
+            // While it scrolls, that happens all the time and can wait for the
+            // next picture.
+            self.memory.again |= !self.memory.moving;
         }
         self.canvas.image
     }
@@ -231,7 +294,7 @@ impl<'a> Ui<'a> {
         let area = self
             .below
             .first()
-            .map_or(&self.canvas, |(_, _, canvas)| canvas)
+            .map_or(&self.canvas, |(.., canvas)| canvas)
             .area();
         (area.w, area.h)
     }
@@ -316,6 +379,36 @@ impl<'a> Ui<'a> {
         let Painter { fonts, icons } = &mut *self.painter;
         let icon = icons.app(fonts, app, pixels);
         (self.canvas).picture(x - size / 2.0, y - size / 2.0, icon.as_ref());
+    }
+
+    /// See `Icons::file`.
+    pub fn file_icon(&mut self, names: &[String], folder: bool, (x, y): (f32, f32), size: f32) {
+        let pixels = (size * self.canvas.scale).round() as u32;
+        let icon = self.painter.icons.file(names, folder, pixels);
+        (self.canvas).picture(x - size / 2.0, y - size / 2.0, icon.as_ref());
+    }
+
+    /// A picture that has the right size already.
+    pub fn picture(&mut self, area: Rect, picture: PixmapRef) {
+        self.canvas.picture(area.x, area.y, picture);
+    }
+
+    /// The logo on the Start button.
+    pub fn logo(&mut self, taskbar: &Taskbar, (x, y): (f32, f32), size: f32) {
+        let color = match taskbar.start_logo_color {
+            LogoColor::Plain if self.theme.dark => Some([0xff; 4]),
+            LogoColor::Plain => Some(self.theme.text),
+            LogoColor::Accent => Some(self.theme.accent),
+            LogoColor::Original => None,
+        };
+        // Logos have less of an edge than the squares.
+        let large = (size * 1.15).round();
+        let pixels = (large * self.canvas.scale).round() as u32;
+        let logo = (self.painter.icons).logo(&taskbar.start_logo, pixels, color);
+        match logo {
+            Some(logo) => (self.canvas).picture(x - large / 2.0, y - large / 2.0, logo.as_ref()),
+            None => self.icon("start", (x, y), size, color.unwrap_or(self.theme.accent)),
+        }
     }
 
     pub fn style(&self, size: f32) -> Style {
@@ -519,9 +612,10 @@ impl<'a> Ui<'a> {
         let used = response.held || response.left();
         if let Some((x, _)) = self.memory.mouse.filter(|_| used) {
             *value = ((x - left) / width).clamp(0.0, 1.0);
-        } else if response.hovered && self.input.scroll != 0.0 {
-            *value = (*value - self.input.scroll.signum() * 0.05).clamp(0.0, 1.0);
-            self.input.scroll = 0.0;
+        } else if response.hovered && self.below.is_empty() {
+            // Not on a page that scrolls: there, it would get in the way.
+            let steps = std::mem::take(&mut self.input.scroll) / WHEEL_STEP;
+            *value = (*value - steps * 0.05).clamp(0.0, 1.0);
         }
         let middle = area.middle().1;
         let x = left + width * value.clamp(0.0, 1.0);
@@ -675,38 +769,57 @@ impl<'a> Ui<'a> {
         old != *text
     }
 
+    /// Moves the cursor of the text field that is in use, counted in characters.
+    pub fn place_cursor(&mut self, position: usize) {
+        self.memory.cursor = position;
+    }
+
     /// Everything until `end_scroll` can be scrolled. Returns where the content
     /// starts: at the top of the area or, after scrolling, above it.
     pub fn begin_scroll(&mut self, name: impl Hash, area: Rect) -> f32 {
         let id = id(name);
-        let canvas = Canvas::new(area, self.canvas.scale);
-        let below = std::mem::replace(&mut self.canvas, canvas);
-        self.below.push((id, area, below));
-        let (position, _) = self.memory.scrolls.get(&id).copied().unwrap_or_default();
-        area.y - position
+        let scroll = self.memory.scrolls.entry(id).or_default();
+        if self.memory.mouse.is_some_and(|mouse| area.contains(mouse)) {
+            let pixels = std::mem::take(&mut self.input.scroll);
+            scroll.target += pixels;
+            // The page stays below the fingers. Only a wheel needs smoothing.
+            if !self.input.wheel {
+                scroll.position += pixels;
+            }
+            self.memory.moving |= pixels != 0.0;
+        }
+        scroll.limit(area.h);
+        self.memory.moving |= scroll.advance(self.seconds);
+        // On whole pixels, or the text would look different all the time.
+        let scale = self.canvas.scale;
+        let start = area.y - (scroll.position * scale).round() / scale;
+
+        let content = self.canvas.cut(area);
+        let below = std::mem::replace(&mut self.canvas, content);
+        self.below.push((id, area, start, below));
+        start
     }
 
     /// `bottom` is where the content ends.
     pub fn end_scroll(&mut self, bottom: f32) {
-        let Some((id, area, below)) = self.below.pop() else {
+        let Some((id, area, start, below)) = self.below.pop() else {
             return;
         };
         let content = std::mem::replace(&mut self.canvas, below);
-        (self.canvas).picture(area.x, area.y, content.image.as_ref());
+        self.canvas.put(&content);
 
-        let (old, _) = self.memory.scrolls.get(&id).copied().unwrap_or_default();
-        let height = bottom - (area.y - old);
-        let end = (height - area.h).max(0.0);
-        let mut position = old;
-        if self.memory.mouse.is_some_and(|mouse| area.contains(mouse)) {
-            position += std::mem::take(&mut self.input.scroll);
-        }
-        position = position.clamp(0.0, end);
+        let scroll = self.memory.scrolls.entry(id).or_default();
+        let old = scroll.position;
+        scroll.height = bottom - start;
+        scroll.limit(area.h);
+        let Scroll {
+            position, height, ..
+        } = *scroll;
+        // The content got shorter.
         if position != old {
             self.memory.again = true;
         }
-        self.memory.scrolls.insert(id, (position, height));
-
+        let end = height - area.h;
         if end > 0.0 {
             let length = (area.h * area.h / height).max(24.0);
             let y = area.y + (area.h - length) * position / end;
@@ -718,12 +831,15 @@ impl<'a> Ui<'a> {
     /// Scrolls so far that the part from `top` to `bottom` can be seen. The
     /// positions count from the start of the content.
     pub fn scroll_to(&mut self, name: impl Hash, area_height: f32, top: f32, bottom: f32) {
-        let (position, _) = self.memory.scrolls.entry(id(name)).or_default();
-        let new = position.min(top).max(bottom - area_height).max(0.0);
-        if new != *position {
-            *position = new;
-            self.memory.again = true;
-        }
+        let scroll = self.memory.scrolls.entry(id(name)).or_default();
+        scroll.target = scroll.target.min(top).max(bottom - area_height).max(0.0);
+    }
+
+    /// For things that change in steps: how many steps the user scrolled.
+    pub fn scrolled_steps(&mut self) -> i32 {
+        let all = self.memory.step + std::mem::take(&mut self.input.scroll) / WHEEL_STEP;
+        self.memory.step = all.fract();
+        all.trunc() as i32
     }
 
     /// Something that is on or off, such as an open list.
@@ -910,6 +1026,8 @@ mod tests {
             test.run(input, draw);
             test.run(Input::default(), draw)
         };
+        // How long the content is turns out when it is drawn for the first time.
+        assert_eq!(scroll(0.0), 0.0);
         assert_eq!(scroll(40.0), -40.0);
         assert_eq!(scroll(1000.0), -150.0);
         assert_eq!(scroll(-1000.0), 0.0);
@@ -927,5 +1045,60 @@ mod tests {
         test.memory.move_mouse(Some((500.0, 90.0)));
         test.run(Input::default(), |ui| ui.slider("s", area, &mut value));
         assert_eq!(value, 1.0);
+    }
+
+    #[test]
+    fn scrolling() {
+        let mut test = Test::new();
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let draw = |ui: &mut Ui| {
+            let start = ui.begin_scroll("s", area);
+            ui.end_scroll(start + 500.0);
+            start
+        };
+        test.memory.move_mouse(Some((10.0, 10.0)));
+        test.run(Input::default(), draw);
+        assert!(!test.memory.moving);
+        // Many small movements of a touchpad count at once, and right away.
+        for _ in 0..10 {
+            test.memory.scroll(5.0, false);
+        }
+        assert_eq!(test.run(Input::default(), draw), -50.0);
+        // A wheel gets there in small steps.
+        test.memory.scroll(60.0, true);
+        let first = test.run(Input::default(), draw);
+        assert!((-109.0..=-50.0).contains(&first) && test.memory.moving);
+        let mut last = first;
+        for _ in 0..200 {
+            if !test.memory.moving {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = test.run(Input::default(), draw);
+            assert!(now <= last);
+            last = now;
+        }
+        assert_eq!(last, -110.0);
+        // Not beyond the ends.
+        test.memory.scroll(9000.0, false);
+        assert_eq!(test.run(Input::default(), draw), -400.0);
+        test.memory.scroll(-9000.0, false);
+        assert_eq!(test.run(Input::default(), draw), 0.0);
+        // The mouse is somewhere else.
+        test.memory.move_mouse(None);
+        test.memory.scroll(50.0, false);
+        assert_eq!(test.run(Input::default(), draw), 0.0);
+    }
+
+    #[test]
+    fn steps() {
+        let mut test = Test::new();
+        let mut scroll = |pixels| {
+            test.memory.scroll(pixels, false);
+            test.run(Input::default(), |ui| ui.scrolled_steps())
+        };
+        assert_eq!(scroll(60.0), 1);
+        assert_eq!([scroll(25.0), scroll(25.0), scroll(25.0)], [0, 0, 1]);
+        assert_eq!(scroll(-135.0), -2);
     }
 }

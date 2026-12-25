@@ -11,6 +11,7 @@ use std::{
 use desktop::{
     canvas::Rect,
     config::Fit,
+    icons::scaled,
     lang::t,
     theme::{ACCENTS, PLAIN, parse},
     ui::{Key, SMALL, Ui},
@@ -24,6 +25,8 @@ use crate::{Loaded, Settings, rows::Rows};
 pub struct Preview {
     pub file: PathBuf,
     picture: Pixmap,
+    /// In the size that is on the screen.
+    shown: Option<Pixmap>,
 }
 
 const PREVIEW: (u32, u32) = (152, 95);
@@ -45,7 +48,11 @@ pub fn load_previews(sender: &Sender<Loaded>) {
                 continue;
             };
             if sender
-                .send(Loaded::Preview(Preview { file, picture }))
+                .send(Loaded::Preview(Preview {
+                    file,
+                    picture,
+                    shown: None,
+                }))
                 .is_err()
             {
                 return;
@@ -112,6 +119,20 @@ fn preview(file: &Path) -> Option<Pixmap> {
         *pixel = tiny_skia::ColorU8::from_rgba(red, green, blue, opacity).premultiply();
     }
     Some(picture)
+}
+
+impl Preview {
+    fn draw(&mut self, ui: &mut Ui, area: Rect) {
+        let size = |length: f32| (length * ui.scale()).round() as u32;
+        let (width, height) = (size(area.w), size(area.h));
+        // Making it smaller takes a while, so that is only done once.
+        if (self.shown.as_ref()).is_none_or(|shown| shown.width() != width) {
+            self.shown = scaled(&self.picture, width, height);
+        }
+        if let Some(shown) = &self.shown {
+            ui.picture(area, shown.as_ref());
+        }
+    }
 }
 
 impl Settings {
@@ -201,8 +222,8 @@ impl Settings {
                     look.wallpaper.is_empty()
                 }
                 Some(index) => {
-                    let preview = &self.previews[index];
-                    ui.photo(area, preview.picture.as_ref());
+                    let preview = &mut self.previews[index];
+                    preview.draw(ui, area);
                     preview.file.as_os_str() == look.wallpaper.as_str()
                 }
             };
@@ -232,10 +253,7 @@ impl Settings {
         let focused = ui.memory.focus == Some(desktop::ui::id("wallpaper"));
         if focused && ui.input.key == Some(Key::Enter) {
             let path = path.trim();
-            let full = match (path.strip_prefix("~/"), env::home_dir()) {
-                (Some(rest), Some(home)) => home.join(rest),
-                _ => path.into(),
-            };
+            let full = full_path(path);
             if full.is_file() || path.is_empty() || parse(path).is_some() {
                 chosen = Some(full.to_string_lossy().into());
                 self.status.error = None;
@@ -263,6 +281,14 @@ impl Settings {
         if rows.field(ui, text, help, "breeze-dark", &mut self.texts.icon_theme) {
             look.icon_theme = self.texts.icon_theme.trim().into();
         }
+    }
+}
+
+/// Replaces "~" by the home folder.
+pub fn full_path(path: &str) -> PathBuf {
+    match (path.trim().strip_prefix("~/"), env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => path.trim().into(),
     }
 }
 

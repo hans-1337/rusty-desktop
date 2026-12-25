@@ -17,6 +17,8 @@ pub struct Config {
     pub look: Look,
     pub taskbar: Taskbar,
     pub start: Start,
+    pub desktop_icons: DesktopIcons,
+    pub desktop_menu: DesktopMenu,
     pub clock: Clock,
     pub keyboard: Keyboard,
     pub mouse: Mouse,
@@ -34,6 +36,7 @@ pub struct Modules {
     pub notifications: Choice,
     pub wallpaper: Choice,
     pub terminal: Choice,
+    pub files: Choice,
     pub lock: Choice,
     pub screenshot: Choice,
     pub passwords: Choice,
@@ -126,6 +129,10 @@ pub struct Taskbar {
     pub middle: Vec<Item>,
     pub right: Vec<Item>,
     pub battery_percent: bool,
+    /// On the Start button: "distribution" for the logo of the Linux that is
+    /// installed, "squares", or the path of a picture.
+    pub start_logo: String,
+    pub start_logo_color: LogoColor,
     /// Names of files in /usr/share/applications, without ".desktop".
     pub pinned: Vec<String>,
 
@@ -153,6 +160,17 @@ impl Edge {
     pub fn is_side(self) -> bool {
         matches!(self, Edge::Left | Edge::Right)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogoColor {
+    /// White, or black in light mode.
+    #[default]
+    Plain,
+    Accent,
+    /// As it is in the picture.
+    Original,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +363,104 @@ pub enum Layout {
     List,
 }
 
+/// The files and folders on the desktop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopIcons {
+    pub on: bool,
+    pub size: f32,
+}
+
+impl Default for DesktopIcons {
+    fn default() -> Self {
+        DesktopIcons {
+            on: true,
+            size: 48.0,
+        }
+    }
+}
+
+/// The menu of a right click on the desktop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopMenu {
+    pub on: bool,
+    pub items: Vec<MenuItem>,
+}
+
+/// In the file: "terminal", { app = "firefox" }, or
+/// { name = "Update", command = "kitty sudo pacman -Syu" }.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MenuItem {
+    Action(Action),
+    App { app: String },
+    Command { name: String, command: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    NewFolder,
+    NewFile,
+    SortIcons,
+    Terminal,
+    Files,
+    Screenshot,
+    Wallpaper,
+    Displays,
+    Taskbar,
+    Settings,
+    /// Switches between dark and light.
+    DarkMode,
+    ShowDesktop,
+    Lock,
+    /// A thin line between other items.
+    Line,
+}
+
+impl Action {
+    pub const ALL: [Action; 14] = [
+        Action::NewFolder,
+        Action::NewFile,
+        Action::SortIcons,
+        Action::Terminal,
+        Action::Files,
+        Action::Screenshot,
+        Action::Wallpaper,
+        Action::Displays,
+        Action::Taskbar,
+        Action::Settings,
+        Action::DarkMode,
+        Action::ShowDesktop,
+        Action::Lock,
+        Action::Line,
+    ];
+}
+
+impl Default for DesktopMenu {
+    fn default() -> Self {
+        let items = [
+            Action::NewFolder,
+            Action::NewFile,
+            Action::SortIcons,
+            Action::Line,
+            Action::Terminal,
+            Action::Files,
+            Action::Line,
+            Action::Displays,
+            Action::Wallpaper,
+            Action::Taskbar,
+            Action::Line,
+            Action::Settings,
+        ];
+        DesktopMenu {
+            on: true,
+            items: items.map(MenuItem::Action).to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Clock {
@@ -398,6 +514,8 @@ pub struct Touchpad {
     /// A light touch is a click.
     pub tap: bool,
     /// Two fingers are the right button. Otherwise, the bottom right corner is.
+    /// Pressing it with two fingers is a right click. Otherwise, its lower right
+    /// corner is. Tapping with two fingers always works.
     pub two_finger_click: bool,
     pub off_while_typing: bool,
 }
@@ -489,7 +607,7 @@ impl Default for Touchpad {
             natural_scroll: true,
             scroll_speed: 1.0,
             tap: true,
-            two_finger_click: true,
+            two_finger_click: false,
             off_while_typing: true,
         }
     }
@@ -533,6 +651,8 @@ impl Default for Taskbar {
                 Item::Notifications,
             ],
             battery_percent: false,
+            start_logo: "distribution".into(),
+            start_logo_color: LogoColor::Plain,
             // Those that aren't installed don't show up.
             pinned: ["kitty", "foot", "firefox"].map(String::from).to_vec(),
             align: None,
@@ -794,5 +914,27 @@ mod tests {
         bar.move_item((Zone::Left, 1), (Zone::Left, 1));
         bar.move_item((Zone::Left, 1), (Zone::Left, 2));
         assert_eq!(bar, new());
+    }
+
+    #[test]
+    fn desktop_menu() {
+        let config: Config = toml::from_str(
+            "[desktop_menu]\nitems = ['terminal', 'dark-mode', { app = 'firefox' }, \
+             { name = 'Update', command = 'kitty true' }]",
+        )
+        .unwrap();
+        let items = &config.desktop_menu.items;
+        assert!(config.desktop_menu.on);
+        assert_eq!(items[1], MenuItem::Action(Action::DarkMode));
+        let app = "firefox".to_string();
+        assert_eq!(items[2], MenuItem::App { app });
+        assert!(matches!(&items[3], MenuItem::Command { name, .. } if name == "Update"));
+        // Whatever is in it, it can be saved and read again.
+        for items in [vec![], items.clone(), items[2..].to_vec()] {
+            let mut config = Config::default();
+            config.desktop_menu.items = items;
+            let text = toml::to_string_pretty(&config).unwrap();
+            assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        }
     }
 }

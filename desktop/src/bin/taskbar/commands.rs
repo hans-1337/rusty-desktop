@@ -41,12 +41,13 @@ pub fn run(command: &str) -> Result<()> {
             send(command).context("The taskbar isn't running")?
         }
         "terminal" => return Err(modules::become_program(Module::Terminal)),
+        "files" => return Err(modules::become_program(Module::Files)),
         "lock" => return Err(modules::become_program(Module::Lock)),
         "screenshot" => return Err(modules::become_program(Module::Screenshot)),
         _ => bail!(
             "Usage: taskbar [start | notifications | do-not-disturb | next-layout | volume-up | \
-             volume-down | mute | mute-mic | brightness-up | brightness-down | terminal | lock | \
-             screenshot]"
+             volume-down | mute | mute-mic | brightness-up | brightness-down | terminal | files | \
+             lock | screenshot]"
         ),
     }
     Ok(())

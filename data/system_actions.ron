@@ -11,8 +11,8 @@
     BrightnessDown: "taskbar brightness-down",
     // The programs for these can be chosen in Settings, on the page "Modules".
     Terminal: "taskbar terminal",
+    HomeFolder: "taskbar files",
     LockScreen: "taskbar lock",
     Screenshot: "taskbar screenshot",
     WebBrowser: "xdg-open https://",
-    HomeFolder: "xdg-open \"$HOME\"",
 }

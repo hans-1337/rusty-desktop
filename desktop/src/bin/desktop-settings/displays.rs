@@ -517,10 +517,18 @@ fn screen_options(ui: &mut Ui, rows: &mut Rows, screen: &mut Screen) {
         })
         .collect();
     rates.sort_by_key(|index| std::cmp::Reverse(screen.modes[*index].refresh));
-    if rates.len() > 1 {
-        let labels: Vec<String> = (rates.iter())
-            .map(|index| format!("{:.2} Hz", screen.modes[*index].refresh as f32 / 1000.0))
-            .collect();
+    let rate = |index: usize| format!("{:.2} Hz", screen.modes[index].refresh as f32 / 1000.0);
+    if rates.len() < 2 {
+        let text = t("Refresh rate", "Obnovovací frekvence");
+        let help = t(
+            "This display has no other one for this resolution",
+            "Obrazovka pro toto rozlišení jinou nemá",
+        );
+        let area = rows.row(ui, text, help, 120.0);
+        ui.text(area, Align::Right, ui.style(TEXT), &rate(screen.mode));
+    } else {
+        let mut labels: Vec<String> = rates.iter().map(|index| rate(*index)).collect();
+        labels[0] += t(" (highest)", " (nejvyšší)");
         let mut chosen = rates
             .iter()
             .position(|index| *index == screen.mode)

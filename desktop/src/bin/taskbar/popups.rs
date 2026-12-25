@@ -2,7 +2,7 @@
 
 //! The small windows that open from the bar.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use desktop::{
@@ -12,7 +12,7 @@ use desktop::{
     lang::t,
     panels::{self, Place},
     system::{audio::Which, tray},
-    ui::{Align, Kind, SMALL, TEXT, Ui},
+    ui::{Align, SMALL, TEXT, Ui},
 };
 use tiny_skia::Pixmap;
 
@@ -34,6 +34,21 @@ pub enum Popup {
     App(String),
     /// The menu of the bar.
     Bar,
+    /// The menu of the desktop.
+    Desktop,
+    /// The menu of a file on the desktop.
+    File(PathBuf),
+    /// Asks for the new name of a file on the desktop.
+    Rename(PathBuf),
+    /// Next to the Start menu: sleep, restart and so on.
+    ShutDown,
+}
+
+impl Popup {
+    /// It has nothing to do with the bar.
+    pub fn is_on_desktop(&self) -> bool {
+        matches!(self, Popup::Desktop | Popup::File(_) | Popup::Rename(_))
+    }
 }
 
 /// Where a pop-up is, seen from the bar.
@@ -46,13 +61,16 @@ pub enum Side {
 }
 
 const PAD: f32 = 16.0;
-const LINE: f32 = 34.0;
+/// The height of a line of a menu.
+pub const LINE: f32 = 34.0;
 
 impl Taskbar {
     pub fn popup_width(&self, popup: &Popup) -> f32 {
         match popup {
             Popup::Start => self.start_width(),
-            Popup::Tray(_) | Popup::App(_) | Popup::Bar => 260.0,
+            Popup::Tray(_) | Popup::App(_) | Popup::Bar | Popup::Desktop => 260.0,
+            Popup::File(_) | Popup::Rename(_) => 240.0,
+            Popup::ShutDown => 180.0,
             Popup::Keyboard => 280.0,
             Popup::Calendar => 300.0,
             Popup::Notifications => 380.0,
@@ -80,6 +98,10 @@ impl Taskbar {
             Popup::Tray(key) => self.draw_tray_menu(ui, panel, key),
             Popup::App(app) => self.draw_app_menu(ui, panel, app),
             Popup::Bar => self.draw_bar_menu(ui, panel),
+            Popup::Desktop => self.draw_desktop_menu(ui, panel),
+            Popup::File(path) => self.draw_file_menu(ui, panel, path),
+            Popup::Rename(path) => self.draw_rename(ui, panel, path),
+            Popup::ShutDown => self.draw_shut_down(ui, panel),
             Popup::Keyboard => self.draw_keyboard(ui, panel),
             Popup::Sound(_) | Popup::Network | Popup::Bluetooth | Popup::Power => {
                 self.draw_panel(ui, panel, popup)
@@ -185,9 +207,9 @@ impl Taskbar {
         if ui.icon_button("later", button(1.0), "down") {
             self.months += 1;
         }
-        if ui.input.scroll != 0.0 {
-            self.months += ui.input.scroll.signum() as i32;
-            ui.input.scroll = 0.0;
+        let steps = ui.scrolled_steps();
+        if steps != 0 {
+            self.months += steps;
             ui.memory.again = true;
         }
         y += 34.0;
@@ -427,11 +449,7 @@ impl Taskbar {
         let picture = item.picture.as_ref().and_then(|picture| {
             let mut picture = icons::resize(Pixmap::clone(picture), size)?;
             if item.plain {
-                let [red, green, blue, _] = ui.theme.text;
-                for pixel in picture.pixels_mut() {
-                    let color = tiny_skia::ColorU8::from_rgba(red, green, blue, pixel.alpha());
-                    *pixel = color.premultiply();
-                }
+                icons::paint_over(&mut picture, ui.theme.text);
             }
             Some(Arc::new(picture))
         });
@@ -465,18 +483,6 @@ pub fn toggle_pin(pinned: &mut Vec<String>, app: &App) {
 fn first_shown(month: NaiveDate) -> NaiveDate {
     let before = month.weekday().num_days_from_monday() as u64;
     month.checked_sub_days(Days::new(before)).unwrap_or(month)
-}
-
-/// Buttons like those at the bottom of the Start menu.
-pub fn small_button(ui: &mut Ui, name: &str, area: Rect, icon: &'static str, label: &str) -> bool {
-    let clicked = ui.button(name, area, "", Kind::Flat);
-    let (x, y) = area.middle();
-    let width = ui.text_width(label, ui.style(TEXT)).min(area.w - 34.0);
-    let start = x - (width + 24.0) / 2.0;
-    ui.icon(icon, (start + 8.0, y), 16.0, ui.theme.text);
-    let text = Rect::new(start + 24.0, area.y, width, area.h);
-    ui.text(text, Align::Left, ui.style(TEXT), label);
-    clicked
 }
 
 #[cfg(test)]

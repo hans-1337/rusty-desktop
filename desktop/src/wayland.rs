@@ -3,13 +3,16 @@
 //! Small things that the taskbar and the Settings app both need to talk to the
 //! window manager.
 
-use std::{io, os::fd::OwnedFd};
+use std::{io, os::fd::OwnedFd, path::Path};
 
 use rustix::fs::inotify;
 use smithay_client_toolkit::{
     reexports::{
         calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
-        client::protocol::{wl_shm, wl_surface::WlSurface},
+        client::{
+            Dispatch, QueueHandle,
+            protocol::{wl_callback::WlCallback, wl_shm, wl_surface::WlSurface},
+        },
     },
     seat::{
         keyboard::{KeyEvent, Keysym},
@@ -21,30 +24,51 @@ use tiny_skia::Pixmap;
 
 use crate::{
     config,
-    ui::{Button, Key},
+    ui::{Button, Key, WHEEL_STEP},
 };
 
-/// Puts a picture on the screen.
-pub fn show(pool: &mut SlotPool, surface: &WlSurface, picture: &Pixmap, scale: f32) {
+/// Puts a picture on the screen. `CompositorHandler::frame` is called when it is
+/// time for the next one: drawing more often would only make everything slow.
+/// Returns false if nothing was shown, so that this won't happen.
+pub fn show<T>(
+    pool: &mut SlotPool,
+    qh: &QueueHandle<T>,
+    surface: &WlSurface,
+    picture: &Pixmap,
+    scale: f32,
+) -> bool
+where
+    T: Dispatch<WlCallback, WlSurface> + 'static,
+{
     let (width, height) = (picture.width() as i32, picture.height() as i32);
     let format = wl_shm::Format::Argb8888;
     let (buffer, canvas) = match pool.create_buffer(width, height, width * 4, format) {
         Ok(buffer) => buffer,
-        Err(err) => return eprintln!("Couldn't draw: {err}"),
+        Err(err) => {
+            eprintln!("Couldn't draw: {err}");
+            return false;
+        }
     };
     // Wayland wants blue first, tiny-skia has red first.
     for (to, from) in canvas
         .chunks_exact_mut(4)
         .zip(picture.data().chunks_exact(4))
     {
-        to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
+        // As one number, which is much faster than one color after the other.
+        let color = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
+        let (red, blue) = (color & 0xff, color >> 16 & 0xff);
+        let color = color & 0xff00_ff00 | red << 16 | blue;
+        to.copy_from_slice(&color.to_le_bytes());
     }
     surface.set_buffer_scale(scale as i32);
     surface.damage_buffer(0, 0, width, height);
     if let Err(err) = buffer.attach_to(surface) {
-        return eprintln!("Couldn't draw: {err}");
+        eprintln!("Couldn't draw: {err}");
+        return false;
     }
+    surface.frame(qh, surface.clone());
     surface.commit();
+    true
 }
 
 pub fn button(code: u32) -> Option<Button> {
@@ -56,11 +80,11 @@ pub fn button(code: u32) -> Option<Button> {
     }
 }
 
-/// How far to scroll, in pixels.
-pub fn scroll(axis: &AxisScroll) -> f32 {
+/// How far to scroll, in pixels, and whether it was a mouse wheel.
+pub fn scroll(axis: &AxisScroll) -> (f32, bool) {
     match axis.value120 {
-        0 => axis.absolute as f32,
-        steps => steps as f32 / 120.0 * 60.0,
+        0 => (axis.absolute as f32, false),
+        steps => (steps as f32 / 120.0 * WHEEL_STEP, true),
     }
 }
 
@@ -89,14 +113,38 @@ pub fn key(event: &KeyEvent, control: bool) -> (Option<Key>, String) {
 /// Calls `changed` whenever the settings file changes.
 pub fn watch_config<T: 'static>(
     events: &LoopHandle<'static, T>,
-    mut changed: impl FnMut(&mut T) + 'static,
+    changed: impl FnMut(&mut T) + 'static,
 ) -> io::Result<()> {
     std::fs::create_dir_all(config::folder())?;
-    let watcher: OwnedFd =
-        inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
     // Editors and we ourselves replace the file, so watch its folder.
     let kinds = inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CLOSE_WRITE;
-    inotify::add_watch(&watcher, config::folder(), kinds)?;
+    watch(events, &config::folder(), kinds, changed)
+}
+
+/// Calls `changed` whenever a file or folder in it appears, goes away or gets
+/// another name.
+pub fn watch_folder<T: 'static>(
+    events: &LoopHandle<'static, T>,
+    folder: &Path,
+    changed: impl FnMut(&mut T) + 'static,
+) -> io::Result<()> {
+    let kinds = inotify::WatchFlags::CREATE
+        | inotify::WatchFlags::DELETE
+        | inotify::WatchFlags::MOVE
+        | inotify::WatchFlags::ATTRIB
+        | inotify::WatchFlags::CLOSE_WRITE;
+    watch(events, folder, kinds, changed)
+}
+
+fn watch<T: 'static>(
+    events: &LoopHandle<'static, T>,
+    folder: &Path,
+    kinds: inotify::WatchFlags,
+    mut changed: impl FnMut(&mut T) + 'static,
+) -> io::Result<()> {
+    let watcher: OwnedFd =
+        inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+    inotify::add_watch(&watcher, folder, kinds)?;
     let source = Generic::new(watcher, Interest::READ, Mode::Level);
     events
         .insert_source(source, move |_, watcher, data| {

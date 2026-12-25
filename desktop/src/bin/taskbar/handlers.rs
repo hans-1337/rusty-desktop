@@ -13,7 +13,7 @@ use cosmic_client_toolkit::{
     wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as WindowId,
 };
 use desktop::{
-    ui::{Input, Key},
+    ui::{Button, Input, Key},
     wayland::{button, key, scroll},
 };
 use smithay_client_toolkit::{
@@ -56,12 +56,17 @@ use crate::{Keyboard, Mouse, Target, Taskbar, popups::Popup};
 
 impl Taskbar {
     fn target(&self, surface: &WlSurface) -> Option<Target> {
-        if (self.popup.as_ref()).is_some_and(|popup| popup.surface.wl_surface() == surface) {
-            return Some(Target::Popup);
+        for target in [Target::Flyout, Target::Popup] {
+            if (self.popup_at(target)).is_some_and(|popup| popup.surface.wl_surface() == surface) {
+                return Some(target);
+            }
         }
         if (self.notice_window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface)
         {
             return Some(Target::Notices);
+        }
+        if (self.icons.window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface) {
+            return Some(Target::Icons);
         }
         let bar = (self.bars.iter()).position(|bar| bar.layer.wl_surface() == surface)?;
         Some(Target::Bar(bar))
@@ -78,6 +83,12 @@ impl Taskbar {
             // The pop-up knows its bar by the position in the list.
             self.close_popup();
         }
+        let window = self.icons.window.as_ref();
+        if window.is_some_and(|window| gone(&window.output, &window.layer)) {
+            // Its menu can't stay without it. It opens again on another screen.
+            self.close_popup();
+            self.icons.window = None;
+        }
         let window = self.notice_window.as_ref();
         if window.is_some_and(|window| gone(&window.output, &window.layer)) {
             // It opens again on another screen.
@@ -92,8 +103,15 @@ impl Taskbar {
 
     fn key(&mut self, event: &KeyEvent) {
         let Some(popup) = &self.popup else {
+            if self.icons.has_keyboard {
+                self.icons_key(event.keysym);
+            }
             return;
         };
+        if event.keysym == Keysym::Escape && self.flyout.is_some() {
+            self.close_flyout();
+            return;
+        }
         if event.keysym == Keysym::Escape && popup.kind != Popup::Start {
             return self.close_popup();
         }
@@ -130,14 +148,28 @@ impl PointerHandler for Taskbar {
                 self.serial = serial;
             }
             let Some(target) = self.target(&event.surface) else {
-                // A click on the wallpaper.
-                if matches!(event.kind, PointerEventKind::Press { .. }) {
-                    self.close_popup();
+                match event.kind {
+                    PointerEventKind::Press { .. } => self.close_popup(),
+                    PointerEventKind::Release { button: code, .. }
+                        if button(code) == Some(Button::Right) =>
+                    {
+                        let layer = (self.wallpapers.iter())
+                            .map(|wallpaper| wallpaper.layer.clone())
+                            .find(|layer| *layer.wl_surface() == event.surface);
+                        if let Some(layer) = layer {
+                            let (x, y) = event.position;
+                            self.open_desktop_menu(&layer, (x as f32, y as f32));
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             };
             if let Target::Bar(index) = target {
                 self.last_bar = index;
+            }
+            if target == Target::Icons && matches!(event.kind, PointerEventKind::Press { .. }) {
+                self.close_popup();
             }
             let Some(view) = self.view(target) else {
                 continue;
@@ -147,6 +179,7 @@ impl PointerHandler for Taskbar {
                 _ => Some((event.position.0 as f32, event.position.1 as f32)),
             };
             view.needs_draw |= view.memory.move_mouse(position);
+
             if target == Target::Notices {
                 self.hold_notices(position.is_some());
             }
@@ -155,10 +188,18 @@ impl PointerHandler for Taskbar {
             match &event.kind {
                 PointerEventKind::Press { button: code, .. } => input.press = button(*code),
                 PointerEventKind::Release { button: code, .. } => input.release = button(*code),
-                PointerEventKind::Axis { vertical, .. } => input.scroll = scroll(vertical),
+                PointerEventKind::Axis { vertical, .. } => {
+                    let (pixels, wheel) = scroll(vertical);
+                    if pixels != 0.0 {
+                        if let Some(view) = self.view(target) {
+                            view.memory.scroll(pixels, wheel);
+                            view.needs_draw = true;
+                        }
+                    }
+                }
                 _ => continue,
             }
-            if input.press.is_some() || input.release.is_some() || input.scroll != 0.0 {
+            if input.press.is_some() || input.release.is_some() {
                 self.run(target, input);
             }
         }
@@ -171,12 +212,13 @@ impl KeyboardHandler for Taskbar {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &WlKeyboard,
-        _: &WlSurface,
+        surface: &WlSurface,
         serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
         self.serial = serial;
+        self.icons.has_keyboard = self.target(surface) == Some(Target::Icons);
     }
 
     fn leave(
@@ -187,6 +229,7 @@ impl KeyboardHandler for Taskbar {
         _: &WlSurface,
         _: u32,
     ) {
+        self.icons.has_keyboard = false;
     }
 
     fn press_key(
@@ -260,15 +303,18 @@ impl PopupHandler for Taskbar {
         surface: &PopupSurface,
         configure: PopupConfigure,
     ) {
-        if let Some(popup) = &mut self.popup
-            && popup.surface == *surface
-        {
-            popup.view.size = (configure.width as f32, configure.height as f32);
-            popup.view.needs_draw = true;
+        for popup in [&mut self.popup, &mut self.flyout].into_iter().flatten() {
+            if popup.surface == *surface {
+                popup.view.size = (configure.width as f32, configure.height as f32);
+                popup.view.needs_draw = true;
+            }
         }
     }
 
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &PopupSurface) {
+        if (self.flyout.as_ref()).is_some_and(|flyout| flyout.surface == *surface) {
+            self.close_flyout();
+        }
         if (self.popup.as_ref()).is_some_and(|popup| popup.surface == *surface) {
             self.close_popup();
         }
@@ -351,6 +397,12 @@ impl LayerShellHandler for Taskbar {
             window.view.size = (width as f32, height as f32);
             window.view.needs_draw = true;
         }
+        if let Some(window) = self.icons.window.as_mut()
+            && window.layer == *layer
+        {
+            window.view.size = (width as f32, height as f32);
+            window.view.needs_draw = true;
+        }
         let wallpaper = (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer == *layer);
         if let Some(wallpaper) = wallpaper {
             wallpaper.size = (width, height);
@@ -390,12 +442,7 @@ impl CompositorHandler for Taskbar {
             wallpaper.scale = scale as u32;
             self.update_wallpapers();
         } else if let Some(target) = self.target(surface) {
-            let view = match target {
-                Target::Bar(index) => Some(&mut self.bars[index].view),
-                Target::Popup => self.popup.as_mut().map(|popup| &mut popup.view),
-                Target::Notices => self.notice_window.as_mut().map(|window| &mut window.view),
-            };
-            if let Some(view) = view {
+            if let Some(view) = self.any_view(target) {
                 view.scale = scale as f32;
                 view.needs_draw = true;
             }
@@ -411,7 +458,14 @@ impl CompositorHandler for Taskbar {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+    /// The screen is ready for another picture. `Taskbar::refresh` runs next.
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
+        if let Some(target) = self.target(surface)
+            && let Some(view) = self.any_view(target)
+        {
+            view.waiting = false;
+        }
+    }
 
     fn surface_enter(
         &mut self,

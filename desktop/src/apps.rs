@@ -7,7 +7,10 @@
 
 use std::{
     collections::HashSet,
-    env, fs,
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -77,25 +80,34 @@ impl App {
             eprintln!("Don't know how to start {}", self.id);
             return;
         }
-        let terminal = match self.in_terminal {
+        let mut command = match self.in_terminal {
             true => modules::in_terminal(),
             false => Vec::new(),
         };
-        // "setsid --fork" detaches the app, so it keeps running without the taskbar.
-        let mut command = Command::new("setsid");
-        command
-            .args(["--fork", "--"])
-            .args(terminal)
-            .args(&self.command)
-            .args(more)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        if let Some(home) = env::home_dir().filter(|home| home.is_dir()) {
-            command.current_dir(home);
-        }
-        if let Err(err) = command.status() {
-            eprintln!("Couldn't start {}: {err}", self.id);
-        }
+        command.extend(self.command.iter().cloned());
+        command.extend(more.iter().map(|part| part.to_string()));
+        start_command(&command);
+    }
+}
+
+/// Runs a program that has nothing more to do with this one.
+pub fn start_command(parts: &[String]) {
+    start_command_in(parts, env::home_dir());
+}
+
+pub fn start_command_in(parts: &[String], folder: Option<PathBuf>) {
+    // "setsid --fork" detaches the app, so it keeps running without the taskbar.
+    let mut command = Command::new("setsid");
+    command
+        .args(["--fork", "--"])
+        .args(parts)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        command.current_dir(folder);
+    }
+    if let Err(err) = command.status() {
+        eprintln!("Couldn't start {}: {err}", parts.join(" "));
     }
 }
 
@@ -105,6 +117,54 @@ pub fn find(app_id: &str) -> Option<App> {
         return Some(App::settings());
     }
     find_in(&folders(), app_id)
+}
+
+/// The app that a ".desktop" file on the desktop starts. Any file could call
+/// itself "Firefox", so it has to belong to an installed app, or someone made it
+/// executable on purpose.
+pub fn shortcut(path: &Path) -> Option<App> {
+    let real = path.canonicalize().ok()?;
+    let installed = folders().iter().any(|folder| {
+        let folder = folder.canonicalize();
+        folder.is_ok_and(|folder| real.starts_with(folder))
+    });
+    let executable = real.metadata().ok()?.permissions().mode() & 0o111 != 0;
+    if !installed && !executable {
+        return None;
+    }
+    if path.file_stem()? == SETTINGS_ID {
+        return Some(App::settings());
+    }
+    read(path).filter(|app| !app.command.is_empty())
+}
+
+/// Puts an app on the desktop. The file is only a link, so an update of the app
+/// also counts for it.
+pub fn create_shortcut(app: &App, folder: &Path) -> io::Result<()> {
+    let name = format!("{}.desktop", app.id);
+    let link = folder.join(&name);
+    let file = (folders().into_iter())
+        .map(|folder| folder.join(&name))
+        .find(|file| file.is_file());
+    if let Some(file) = file {
+        return symlink(file, link);
+    }
+    let quoted: Vec<_> = (app.command.iter())
+        .map(|part| format!("\"{part}\""))
+        .collect();
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nIcon={}\nExec={}\n",
+        app.name,
+        app.icon,
+        quoted.join(" "),
+    );
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(link)?;
+    file.write_all(text.as_bytes())
 }
 
 /// Every app for the Start menu, sorted by name.

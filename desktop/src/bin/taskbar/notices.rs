@@ -395,6 +395,21 @@ impl Taskbar {
         }
     }
 
+    /// The window manager keeps the place of the bar free, except if windows may
+    /// go below it.
+    pub fn keep_off_bar(&self, layer: &LayerSurface) {
+        let taskbar = &self.config.taskbar;
+        if taskbar.visibility == Visibility::Above && self.is_built_in(Module::Taskbar) {
+            let bar = (taskbar.thickness() + taskbar.gap()) as i32;
+            match taskbar.position {
+                Edge::Bottom => layer.set_margin(0, 0, bar, 0),
+                Edge::Top => layer.set_margin(bar, 0, 0, 0),
+                Edge::Left => layer.set_margin(0, 0, 0, bar),
+                Edge::Right => layer.set_margin(0, bar, 0, 0),
+            }
+        }
+    }
+
     fn open_notice_window(&mut self) {
         // On the screen that was used last.
         let Some(bar) = self.bars.get(self.last_bar).or(self.bars.first()) else {
@@ -412,18 +427,7 @@ impl Taskbar {
         };
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | side);
         layer.set_size((WIDTH + 2.0 * GAP) as u32, 0);
-        // The window manager keeps the place of the bar free, except if windows
-        // may go below it.
-        let taskbar = &self.config.taskbar;
-        if taskbar.visibility == Visibility::Above && self.is_built_in(Module::Taskbar) {
-            let bar = (taskbar.thickness() + taskbar.gap()) as i32;
-            match taskbar.position {
-                Edge::Bottom => layer.set_margin(0, 0, bar, 0),
-                Edge::Top => layer.set_margin(bar, 0, 0, 0),
-                Edge::Left => layer.set_margin(0, 0, 0, bar),
-                Edge::Right => layer.set_margin(0, bar, 0, 0),
-            }
-        }
+        self.keep_off_bar(&layer);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
         self.notice_window = Some(NoticeWindow {

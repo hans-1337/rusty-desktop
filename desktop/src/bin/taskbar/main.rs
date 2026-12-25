@@ -6,6 +6,8 @@
 //! - `buttons.rs`: which app buttons there are and what a click does
 //! - `start.rs`: the Start menu
 //! - `popups.rs`: the other small windows, such as volume or calendar
+//! - `desktop_icons.rs`: the files and folders on the desktop
+//! - `desktop_menu.rs`: the menu of a right click on the desktop
 //! - `notices.rs`: notifications from apps
 //! - `programs.rs`: runs other programs that replace a part of the desktop
 //! - `wallpaper.rs`: the picture behind all windows
@@ -19,6 +21,8 @@
 mod bar;
 mod buttons;
 mod commands;
+mod desktop_icons;
+mod desktop_menu;
 mod handlers;
 mod notices;
 mod popups;
@@ -78,7 +82,7 @@ use smithay_client_toolkit::{
             globals::registry_queue_init,
             protocol::{
                 wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer,
-                wl_seat::WlSeat,
+                wl_seat::WlSeat, wl_surface::WlSurface,
             },
         },
         protocols::{
@@ -99,6 +103,7 @@ use tiny_skia::Pixmap;
 
 use crate::{
     buttons::{Button, Click, Window, buttons},
+    desktop_icons::DesktopIcons,
     notices::{NoticeWindow, Notices},
     popups::{Popup, Side},
     programs::Programs,
@@ -154,8 +159,10 @@ fn main() -> Result<()> {
         }),
         bars: Vec::new(),
         wallpapers: Vec::new(),
+        icons: DesktopIcons::new(),
         pictures,
         popup: None,
+        flyout: None,
         notice_window: None,
         mouse: None,
         keyboard: None,
@@ -231,6 +238,7 @@ fn main() -> Result<()> {
     if let Err(err) = watch_config(&handle, Taskbar::read_config) {
         eprintln!("Changes of the settings need a restart: {err}");
     }
+    taskbar.watch_desktop();
     if let Err(err) = commands::listen(&handle) {
         eprintln!("Keyboard shortcuts for the taskbar won't work: {err}");
     }
@@ -266,8 +274,11 @@ pub struct Taskbar {
     /// One for each screen, the same goes for the wallpapers.
     bars: Vec<Bar>,
     wallpapers: Vec<Wallpaper>,
+    icons: DesktopIcons,
     pictures: Sender<(String, Pixmap)>,
     popup: Option<OpenPopup>,
+    /// Belongs to the pop-up and opens next to it.
+    flyout: Option<OpenPopup>,
     /// Only while there is a notification on the screen.
     notice_window: Option<NoticeWindow>,
 
@@ -323,6 +334,8 @@ struct View {
     needs_draw: bool,
     /// Drawn, but not on the screen yet.
     picture: Option<Pixmap>,
+    /// The screen isn't ready for another picture yet.
+    waiting: bool,
 }
 
 struct Bar {
@@ -371,7 +384,15 @@ struct Keyboard {
 enum Target {
     Bar(usize),
     Popup,
+    Flyout,
     Notices,
+    Icons,
+}
+
+/// What a pop-up belongs to.
+enum Parent<'a> {
+    Layer(&'a LayerSurface),
+    Popup(&'a PopupSurface),
 }
 
 impl View {
@@ -382,7 +403,21 @@ impl View {
             scale,
             needs_draw: true,
             picture: None,
+            waiting: false,
         }
+    }
+
+    /// Puts what was drawn on the screen, if that is ready. Tells whether it did.
+    fn show(&mut self, pool: &mut SlotPool, qh: &QueueHandle<Taskbar>, on: &WlSurface) -> bool {
+        if self.waiting {
+            return false;
+        }
+        let Some(picture) = self.picture.take() else {
+            return false;
+        };
+        self.waiting = show(pool, qh, on, &picture, self.scale);
+        self.needs_draw |= self.memory.moving;
+        true
     }
 }
 
@@ -392,12 +427,17 @@ impl Taskbar {
         if std::mem::take(&mut self.windows_changed) {
             self.update_buttons();
         }
+        self.update_icons();
         self.hide_bars();
-        let targets = (0..self.bars.len())
-            .map(Target::Bar)
-            .chain([Target::Popup, Target::Notices]);
+        let targets = (0..self.bars.len()).map(Target::Bar).chain([
+            Target::Popup,
+            Target::Flyout,
+            Target::Notices,
+            Target::Icons,
+        ]);
         for target in targets {
-            if self.view(target).is_some_and(|view| view.needs_draw) {
+            let ready = |view: &mut View| view.needs_draw && !view.waiting;
+            if self.view(target).is_some_and(ready) {
                 self.run(target, Input::default());
             }
         }
@@ -408,21 +448,30 @@ impl Taskbar {
         for bar in &mut self.bars {
             bar.view.needs_draw = true;
         }
-        if let Some(popup) = &mut self.popup {
+        for popup in [&mut self.popup, &mut self.flyout].into_iter().flatten() {
             popup.view.needs_draw = true;
         }
         if let Some(window) = &mut self.notice_window {
             window.view.needs_draw = true;
         }
+        if let Some(window) = &mut self.icons.window {
+            window.view.needs_draw = true;
+        }
     }
 
     fn view(&mut self, target: Target) -> Option<&mut View> {
+        (self.any_view(target)).filter(|view| view.size.0 > 0.0)
+    }
+
+    /// Also one that has no size yet.
+    fn any_view(&mut self, target: Target) -> Option<&mut View> {
         match target {
             Target::Bar(index) => Some(&mut self.bars.get_mut(index)?.view),
             Target::Popup => Some(&mut self.popup.as_mut()?.view),
+            Target::Flyout => Some(&mut self.flyout.as_mut()?.view),
             Target::Notices => Some(&mut self.notice_window.as_mut()?.view),
+            Target::Icons => Some(&mut self.icons.window.as_mut()?.view),
         }
-        .filter(|view| view.size.0 > 0.0)
     }
 
     /// Draws a bar or the pop-up, and does what the user wants with it.
@@ -440,7 +489,7 @@ impl Taskbar {
             };
             let theme = Theme::new(&self.config);
             // Not the pop-up itself: a copy would keep it on the screen.
-            let popup = self.popup.as_ref().map(|popup| {
+            let popup = self.popup_at(target).map(|popup| {
                 let surface = popup.surface.wl_surface().clone();
                 (surface, popup.kind.clone(), popup.side)
             });
@@ -456,19 +505,20 @@ impl Taskbar {
             let mut panel = Rect::default();
             match (target, &popup) {
                 (Target::Bar(index), _) => panel = self.draw_bar(&mut ui, index),
-                (Target::Popup, Some((_, kind, side))) => {
+                (Target::Popup | Target::Flyout, Some((_, kind, side))) => {
                     panel = self.draw_popup(&mut ui, kind, *side);
                 }
-                (Target::Popup, None) => {}
+                (Target::Popup | Target::Flyout, None) => {}
                 (Target::Notices, _) => panel = self.draw_notices(&mut ui),
+                (Target::Icons, _) => self.draw_icons(&mut ui),
             }
             let picture = ui.finish();
             self.painter = Some(painter);
 
             // A click may have closed the pop-up, or opened another one.
-            if target == Target::Popup
-                && self.popup.as_ref().map(|popup| popup.surface.wl_surface())
-                    != popup.as_ref().map(|(surface, ..)| surface)
+            let now = self.popup_at(target);
+            if now.map(|popup| popup.surface.wl_surface())
+                != popup.as_ref().map(|(surface, ..)| surface)
             {
                 return;
             }
@@ -485,6 +535,14 @@ impl Taskbar {
         }
     }
 
+    fn popup_at(&self, target: Target) -> Option<&OpenPopup> {
+        match target {
+            Target::Popup => self.popup.as_ref(),
+            Target::Flyout => self.flyout.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Clicks next to the panel should go to the windows below.
     fn set_panel(&mut self, target: Target, panel: Rect) {
         let (old, surface) = match target {
@@ -492,14 +550,22 @@ impl Taskbar {
                 let bar = &mut self.bars[index];
                 (&mut bar.panel, bar.layer.wl_surface())
             }
-            Target::Popup => match &mut self.popup {
-                Some(popup) => (&mut popup.panel, popup.surface.wl_surface()),
-                None => return,
-            },
+            Target::Popup | Target::Flyout => {
+                let popup = match target {
+                    Target::Popup => &mut self.popup,
+                    _ => &mut self.flyout,
+                };
+                match popup {
+                    Some(popup) => (&mut popup.panel, popup.surface.wl_surface()),
+                    None => return,
+                }
+            }
             Target::Notices => match &mut self.notice_window {
                 Some(window) => (&mut window.panel, window.layer.wl_surface()),
                 None => return,
             },
+            // All of it reacts, also between the icons.
+            Target::Icons => return,
         };
         if *old == panel {
             return;
@@ -516,23 +582,22 @@ impl Taskbar {
     fn show(&mut self) {
         for index in 0..self.bars.len() {
             let bar = &mut self.bars[index];
-            if let Some(picture) = bar.view.picture.take() {
-                let surface = bar.layer.wl_surface();
-                show(&mut self.pool, surface, &picture, bar.view.scale);
+            let surface = bar.layer.wl_surface();
+            if bar.view.show(&mut self.pool, &self.qh, surface) {
                 self.tell_button_areas(index);
             }
         }
-        if let Some(popup) = &mut self.popup
-            && let Some(picture) = popup.view.picture.take()
-        {
+        for popup in [&mut self.popup, &mut self.flyout].into_iter().flatten() {
             let surface = popup.surface.wl_surface();
-            show(&mut self.pool, surface, &picture, popup.view.scale);
+            popup.view.show(&mut self.pool, &self.qh, surface);
         }
-        if let Some(window) = &mut self.notice_window
-            && let Some(picture) = window.view.picture.take()
-        {
+        if let Some(window) = &mut self.notice_window {
             let surface = window.layer.wl_surface();
-            show(&mut self.pool, surface, &picture, window.view.scale);
+            window.view.show(&mut self.pool, &self.qh, surface);
+        }
+        if let Some(window) = &mut self.icons.window {
+            let surface = window.layer.wl_surface();
+            window.view.show(&mut self.pool, &self.qh, surface);
         }
     }
 
@@ -859,7 +924,8 @@ impl Taskbar {
             self.place_bar(&bar.layer);
             bar.layer.commit();
         }
-        // It opens again in the right place.
+        // They open again in the right place.
+        self.icons.window = None;
         self.notice_window = None;
         self.notices_changed();
     }
@@ -868,7 +934,9 @@ impl Taskbar {
     fn hide_bars(&mut self) {
         let hides =
             self.config.taskbar.visibility == Visibility::Hide && self.is_built_in(Module::Taskbar);
-        let popup = self.popup.as_ref().map(|popup| popup.bar);
+        let popup = (self.popup.as_ref())
+            .filter(|popup| !popup.kind.is_on_desktop())
+            .map(|popup| popup.bar);
         for index in 0..self.bars.len() {
             let bar = &mut self.bars[index];
             let needed = !hides || bar.view.memory.mouse.is_some() || popup == Some(index);
@@ -982,7 +1050,13 @@ impl Taskbar {
             match SlotPool::new(picture.data().len(), &self.shm) {
                 Ok(mut pool) => {
                     let surface = wallpaper.layer.wl_surface();
-                    show(&mut pool, surface, picture, wallpaper.scale as f32);
+                    show(
+                        &mut pool,
+                        &self.qh,
+                        surface,
+                        picture,
+                        wallpaper.scale as f32,
+                    );
                 }
                 Err(err) => eprintln!("Couldn't show the wallpaper: {err}"),
             }
@@ -996,6 +1070,8 @@ impl Taskbar {
     }
 
     pub fn close_popup(&mut self) {
+        // The one on top has to go first.
+        self.flyout = None;
         self.popup = None;
         for bar in self.bars.iter_mut().filter(|bar| bar.in_front) {
             bar.in_front = false;
@@ -1092,17 +1168,10 @@ impl Taskbar {
         }
         position.set_size(width as i32, height as i32);
 
-        let surface = self.compositor.create_surface(&self.qh);
-        let surface =
-            PopupSurface::from_surface(None, &position, &self.qh, surface, &self.xdg_shell);
-        let surface = match surface {
-            Ok(surface) => surface,
-            Err(err) => return eprintln!("Couldn't open a pop-up: {err}"),
+        let Some(surface) = self.create_popup(&position, Parent::Layer(&parent.layer), &seat)
+        else {
+            return;
         };
-        parent.layer.get_popup(surface.xdg_popup());
-        // It gets the keyboard, and closes with a click somewhere else.
-        surface.xdg_popup().grab(&seat, self.serial);
-        surface.wl_surface().commit();
 
         self.status.error = None;
         match &kind {
@@ -1120,7 +1189,126 @@ impl Taskbar {
             Popup::Notifications => self.see_notices(),
             _ => {}
         }
-        self.popup = Some(OpenPopup {
+        self.popup = Some(OpenPopup::new(kind, bar, side, surface, scale));
+    }
+
+    fn create_popup(
+        &self,
+        position: &XdgPositioner,
+        parent: Parent,
+        seat: &WlSeat,
+    ) -> Option<PopupSurface> {
+        let surface = self.compositor.create_surface(&self.qh);
+        let below = match parent {
+            Parent::Popup(popup) => Some(popup.xdg_surface()),
+            Parent::Layer(_) => None,
+        };
+        let surface =
+            PopupSurface::from_surface(below, position, &self.qh, surface, &self.xdg_shell);
+        let surface = match surface {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!("Couldn't open a pop-up: {err}");
+                return None;
+            }
+        };
+        if let Parent::Layer(layer) = parent {
+            layer.get_popup(surface.xdg_popup());
+        }
+        // It gets the keyboard, and closes with a click somewhere else.
+        surface.xdg_popup().grab(seat, self.serial);
+        surface.wl_surface().commit();
+        Some(surface)
+    }
+
+    /// Opens the menu of the power button next to the Start menu, or closes it.
+    pub fn toggle_shut_down(&mut self) {
+        if self.close_flyout() {
+            return;
+        }
+        let (Some(start), Some(seat)) = (&self.popup, &self.seat) else {
+            return;
+        };
+        let Ok(position) = XdgPositioner::new(&self.xdg_shell) else {
+            return;
+        };
+        let kind = Popup::ShutDown;
+        let (width, height) = (self.popup_width(&kind), self.shut_down_height());
+        position.set_size(width as i32, height as i32);
+        let [x, y, w, h] =
+            [start.panel.x, start.panel.y, start.panel.w, start.panel.h].map(|value| value as i32);
+        position.set_anchor_rect(x, y, w, h);
+        // Its lower edge is where that of the Start menu is.
+        position.set_anchor(Corner::BottomRight);
+        position.set_gravity(Gravity::TopRight);
+        position.set_offset(POPUP_GAP as i32, 0);
+        // On the left side, if there is no space on the right.
+        position.set_constraint_adjustment(
+            ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::SlideY,
+        );
+        let (bar, scale) = (start.bar, start.view.scale);
+        let surface = self.create_popup(&position, Parent::Popup(&start.surface), seat);
+        self.flyout = surface.map(|surface| OpenPopup::new(kind, bar, Side::Below, surface, scale));
+    }
+
+    /// Tells whether it was open.
+    pub fn close_flyout(&mut self) -> bool {
+        if let Some(popup) = &mut self.popup {
+            popup.view.needs_draw = true;
+        }
+        self.flyout.take().is_some()
+    }
+
+    /// Opens the menu of the desktop at the mouse.
+    fn open_desktop_menu(&mut self, layer: &LayerSurface, (x, y): (f32, f32)) {
+        self.icons.menu_at = (x, y);
+        let height = self.desktop_menu_height();
+        if self.config.desktop_menu.on && height > 0.0 {
+            let mouse = Rect::new(x, y, 1.0, 1.0);
+            self.open_on_desktop(layer, Popup::Desktop, height, mouse);
+        }
+    }
+
+    /// Opens a pop-up on the wallpaper or among the icons, next to `area`.
+    fn open_on_desktop(&mut self, layer: &LayerSurface, kind: Popup, height: f32, area: Rect) {
+        self.close_popup();
+        let Some(seat) = &self.seat else {
+            return;
+        };
+        let wallpapers = self.wallpapers.iter();
+        let mut parents = wallpapers.map(|parent| (&parent.layer, &parent.output));
+        let icons = self.icons.window.as_ref();
+        let icons = icons.map(|parent| (&parent.layer, &parent.output));
+        let Some((_, output)) = parents.find(|(parent, _)| *parent == layer).or(icons) else {
+            return;
+        };
+        let Ok(position) = XdgPositioner::new(&self.xdg_shell) else {
+            return;
+        };
+        position.set_size(self.popup_width(&kind) as i32, height as i32);
+        let [x, y, w, h] = [area.x, area.y, area.w, area.h].map(|value| value as i32);
+        position.set_anchor_rect(x, y, w.max(1), h.max(1));
+        let (anchor, gravity) = match kind {
+            Popup::Rename(_) => (Corner::Bottom, Gravity::Bottom),
+            _ => (Corner::BottomRight, Gravity::BottomRight),
+        };
+        position.set_anchor(anchor);
+        position.set_gravity(gravity);
+        // At the edges of the screen, it opens to the other side.
+        position.set_constraint_adjustment(ConstraintAdjustment::all());
+        let bar = self.bars.iter().position(|bar| bar.output == *output);
+        let scale = self.scale_of(output) as f32;
+        let surface = self.create_popup(&position, Parent::Layer(layer), seat);
+        self.popup = surface
+            .map(|surface| OpenPopup::new(kind, bar.unwrap_or(0), Side::Below, surface, scale));
+    }
+}
+
+impl OpenPopup {
+    fn new(kind: Popup, bar: usize, side: Side, surface: PopupSurface, scale: f32) -> Self {
+        OpenPopup {
             kind,
             bar,
             side,
@@ -1128,7 +1316,7 @@ impl Taskbar {
             // The size stays zero until the window manager is ready for it.
             view: View::new((0.0, 0.0), scale),
             panel: Rect::default(),
-        });
+        }
     }
 }
 

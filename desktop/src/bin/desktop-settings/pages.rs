@@ -26,6 +26,7 @@ pub enum Page {
     Look,
     Taskbar,
     Start,
+    DesktopMenu,
     Notifications,
     Displays,
     Devices,
@@ -46,6 +47,7 @@ impl Page {
             "bluetooth" => Page::Bluetooth,
             "taskbar" => Page::Taskbar,
             "start" => Page::Start,
+            "desktop-menu" => Page::DesktopMenu,
             "notifications" => Page::Notifications,
             "displays" => Page::Displays,
             "devices" => Page::Devices,
@@ -67,6 +69,7 @@ impl Page {
             Page::Look => ("picture", t("Personalization", "Přizpůsobení")),
             Page::Taskbar => ("taskbar", t("Taskbar", "Hlavní panel")),
             Page::Start => ("start", t("Start menu", "Nabídka Start")),
+            Page::DesktopMenu => ("desktop", t("Desktop", "Plocha")),
             Page::Notifications => ("bell", t("Notifications", "Oznámení")),
             Page::Displays => ("display", t("Displays", "Obrazovky")),
             Page::Devices => ("mouse", t("Devices", "Zařízení")),
@@ -113,6 +116,15 @@ impl Page {
             Page::Start => &[
                 ("Start menu layout", "Rozložení nabídky Start"),
                 ("Pinned apps in Start", "Připnuté aplikace ve Startu"),
+                ("Logo on the Start button", "Logo na tlačítku Start"),
+            ],
+            Page::DesktopMenu => &[
+                ("Icons on the desktop", "Ikony na ploše"),
+                ("Right-click menu", "Nabídka pravého tlačítka"),
+                (
+                    "Add a command to the menu",
+                    "Přidat příkaz do nabídky plochy",
+                ),
             ],
             Page::Notifications => &[
                 ("Do not disturb", "Nerušit"),
@@ -170,6 +182,7 @@ impl Page {
                 ("Use another taskbar", "Použít jiný panel"),
                 ("Use another notification program", "Použít jiná oznámení"),
                 ("Terminal", "Terminál"),
+                ("File manager", "Správce souborů"),
                 ("Lock screen program", "Program na zamykání obrazovky"),
                 ("Screenshot program", "Program na snímky obrazovky"),
                 (
@@ -197,7 +210,13 @@ pub fn sections() -> [(&'static str, &'static [Page]); 4] {
         ),
         (
             t("Appearance", "Vzhled"),
-            &[Page::Look, Page::Taskbar, Page::Start, Page::Notifications],
+            &[
+                Page::Look,
+                Page::Taskbar,
+                Page::Start,
+                Page::DesktopMenu,
+                Page::Notifications,
+            ],
         ),
         (
             t("Hardware", "Hardware"),
@@ -257,7 +276,13 @@ fn without_accents(text: &str) -> String {
 }
 
 /// Buttons to move a line of a list or to remove it.
-fn list_buttons(ui: &mut Ui, name: &str, area: Rect, index: usize, count: usize) -> Option<Change> {
+pub fn list_buttons(
+    ui: &mut Ui,
+    name: &str,
+    area: Rect,
+    index: usize,
+    count: usize,
+) -> Option<Change> {
     let button = |place: f32| {
         let size = area.h;
         Rect::new(area.right() - (place + 1.0) * size, area.y, size, size)
@@ -276,13 +301,13 @@ fn list_buttons(ui: &mut Ui, name: &str, area: Rect, index: usize, count: usize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Change {
+pub enum Change {
     Move(usize, usize),
     Remove(usize),
 }
 
 impl Change {
-    fn apply<T>(self, list: &mut Vec<T>) {
+    pub fn apply<T>(self, list: &mut Vec<T>) {
         match self {
             Change::Move(from, to) => list.swap(from, to),
             Change::Remove(index) => {
@@ -300,6 +325,7 @@ impl Settings {
             Page::Look => self.look_page(ui, &mut rows),
             Page::Taskbar => self.taskbar_page(ui, &mut rows),
             Page::Start => self.start_page(ui, &mut rows),
+            Page::DesktopMenu => self.desktop_menu_page(ui, &mut rows),
             Page::Sound => {
                 let (status, system) = (&mut self.status, &self.system);
                 for which in [Which::Speaker, Which::Microphone] {
@@ -428,6 +454,9 @@ impl Settings {
         rows.switch(ui, t("User name", "Jméno uživatele"), "", &mut start.user);
         let text = t("Power button", "Tlačítko napájení");
         rows.switch(ui, text, "", &mut start.power);
+
+        rows.title(ui, t("Start button", "Tlačítko Start"));
+        self.logo_rows(ui, rows);
 
         rows.title(ui, t("Pinned apps", "Připnuté aplikace"));
         self.pinned_apps(ui, rows, |config| &mut config.start.pinned);

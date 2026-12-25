@@ -9,17 +9,20 @@ use desktop::{
     canvas::Rect,
     config::Layout,
     lang::t,
+    modules::Module,
     system::run,
     ui::{Align, Key, Kind, SMALL, TEXT, Ui},
 };
 
 use crate::{
     Taskbar,
-    popups::{pin_label, small_button, toggle_pin},
+    desktop_menu::run_command,
+    popups::{LINE, pin_label, toggle_pin},
 };
 
 const PAD: f32 = 20.0;
-const LINE: f32 = 42.0;
+/// The height of an app in the list.
+const ROW: f32 = 42.0;
 
 #[derive(Default)]
 pub struct StartMenu {
@@ -29,7 +32,6 @@ pub struct StartMenu {
     all: bool,
     /// The app that Enter starts.
     selected: usize,
-    power: bool,
     /// The app with an open menu, and where that is.
     menu: Option<(App, (f32, f32))>,
 }
@@ -132,7 +134,7 @@ impl Taskbar {
         };
         let cell = match config.layout {
             Layout::Grid => (width / columns as f32, self.start_cell().1),
-            Layout::List => (width, LINE),
+            Layout::List => (width, ROW),
         };
         let rows = match config.layout {
             Layout::Grid => config.rows.clamp(1, 8) as f32,
@@ -143,8 +145,7 @@ impl Taskbar {
         } else {
             12.0
         };
-        let power = if self.start.power { 44.0 } else { 0.0 };
-        let space = ui.size().1 - (y - panel.y) - footer - power;
+        let space = ui.size().1 - (y - panel.y) - footer;
         let area = Rect::new(panel.x + 8.0, y, panel.w - 16.0, (rows * cell.1).min(space));
 
         self.move_selection(ui, columns, shown.len());
@@ -179,7 +180,7 @@ impl Taskbar {
                 }
                 Layout::Grid => ui.app_icon(app, cell.middle(), icon),
                 Layout::List => {
-                    let icon = icon.min(LINE - 12.0);
+                    let icon = icon.min(ROW - 12.0);
                     let (_, middle) = cell.middle();
                     ui.app_icon(app, (x + 10.0 + icon / 2.0, middle), icon);
                     let text = Rect::new(x + icon + 24.0, y, cell.w - icon - 30.0, cell.h);
@@ -210,10 +211,6 @@ impl Taskbar {
         }
         y = area.bottom();
 
-        if self.start.power {
-            self.draw_power(ui, Rect::new(left, y + 4.0, width, 36.0));
-            y += power;
-        }
         if config.user || config.power {
             y += 8.0;
             ui.fill(Rect::new(panel.x, y, panel.w, 1.0), 0.0, ui.theme.border);
@@ -225,8 +222,17 @@ impl Taskbar {
                 ui.text(text, Align::Left, ui.style(TEXT), &name);
             }
             let button = |index: f32| Rect::new(row.right() - index * 38.0, row.y, 36.0, 36.0);
-            if config.power && ui.icon_button("power", button(1.0), "power") {
-                self.start.power = !self.start.power;
+            if config.power {
+                let place = button(1.0);
+                if self.flyout.is_some() {
+                    ui.fill(place, ui.radius(), ui.theme.control);
+                }
+                if ui.icon_button("power", place, "power") {
+                    self.toggle_shut_down();
+                } else if ui.input.release.is_some() {
+                    // A click somewhere else in the Start menu.
+                    self.close_flyout();
+                }
             }
             let place = button(if config.power { 2.0 } else { 1.0 });
             if ui.icon_button("open settings", place, "settings") {
@@ -264,7 +270,8 @@ impl Taskbar {
     fn draw_start_menu(&mut self, ui: &mut Ui, panel: Rect, app: &App, (x, y): (f32, f32)) {
         // A click anywhere else closes it.
         let outside = ui.touch("outside", panel).clicked.is_some();
-        let size = (230.0, 2.0 * 34.0 + 12.0);
+        let icons = self.config.desktop_icons.on;
+        let size = (230.0, if icons { 3.0 } else { 2.0 } * 34.0 + 12.0);
         let area = Rect::new(
             x.min(panel.right() - size.0 - 8.0),
             y.min(panel.bottom() - size.1 - 8.0),
@@ -299,26 +306,57 @@ impl Taskbar {
         if taskbar {
             self.change_config(|config| toggle_pin(&mut config.taskbar.pinned, app));
         }
-        if start || taskbar || outside {
+        let mut desktop = false;
+        if icons {
+            let label = match self.is_on_desktop(app) {
+                true => t("Remove from desktop", "Odebrat z plochy"),
+                false => t("Add to desktop", "Přidat na plochu"),
+            };
+            desktop = ui
+                .line("desktop", row(2.0), Some("desktop"), label, false)
+                .left();
+        }
+        if desktop {
+            self.toggle_on_desktop(app);
+        }
+        if start || taskbar || desktop || outside {
             self.start.menu = None;
             ui.memory.again = true;
         }
     }
 
-    fn draw_power(&mut self, ui: &mut Ui, area: Rect) {
-        let choices = [
+    /// What the power button offers: an icon, which is also its name in the code,
+    /// and a label.
+    fn shut_down_choices(&self) -> Vec<(&'static str, &'static str)> {
+        let mut choices = vec![
             ("sleep", t("Sleep", "Spánek")),
-            ("restart", t("Restart", "Restart")),
-            ("power", t("Shut down", "Vypnout")),
             ("sign-out", t("Sign out", "Odhlásit")),
+            ("power", t("Shut down", "Vypnout")),
+            ("restart", t("Restart", "Restartovat")),
         ];
-        let width = area.w / choices.len() as f32;
-        for (index, (icon, label)) in choices.into_iter().enumerate() {
-            let part = Rect::new(area.x + index as f32 * width, area.y, width, area.h);
-            if !small_button(ui, label, part.inset(1.0), icon, label) {
+        if Module::Lock.command(&self.config.modules).is_some() {
+            choices.insert(0, ("lock", t("Lock", "Zamknout")));
+        }
+        choices
+    }
+
+    pub fn shut_down_height(&self) -> f32 {
+        self.shut_down_choices().len() as f32 * LINE + 12.0
+    }
+
+    pub fn draw_shut_down(&mut self, ui: &mut Ui, panel: Rect) -> f32 {
+        let mut y = panel.y + 6.0;
+        for (icon, label) in self.shut_down_choices() {
+            let row = Rect::new(panel.x + 6.0, y, panel.w - 12.0, LINE);
+            y += LINE;
+            if !ui.line(icon, row, Some(icon), label, false).left() {
                 continue;
             }
             self.close_popup();
+            if icon == "lock" {
+                run_command("lock");
+                continue;
+            }
             // In the test window (dev-window.sh) the real computer stays on.
             if env::var_os("DESKTOP_TEST").is_some() {
                 eprintln!("Test window: \"{label}\" was clicked, nothing happens");
@@ -334,6 +372,7 @@ impl Taskbar {
                 }
             });
         }
+        y + 6.0
     }
 }
 

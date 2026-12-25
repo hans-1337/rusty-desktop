@@ -6,7 +6,8 @@
 use chrono::Local;
 use desktop::{
     canvas::Rect,
-    config::{Edge, Item, Length, Spot, Taskbar, Visibility, Zone},
+    config::{Edge, Item, Length, LogoColor, Spot, Taskbar, Visibility, Zone},
+    icons::{self, distribution},
     lang::t,
     modules::Module,
     panels::battery_icon,
@@ -15,7 +16,7 @@ use desktop::{
     ui::{Align, Kind, Response, SMALL, TEXT, Ui},
 };
 
-use crate::{Settings, rows::Rows};
+use crate::{Settings, look::full_path, rows::Rows};
 
 const GAP: f32 = 4.0;
 const HEIGHT: f32 = 52.0;
@@ -395,7 +396,7 @@ impl Settings {
         ui.highlight(area, radius, response);
         let (x, y) = area.middle();
         match item {
-            Item::Start => ui.icon("start", (x, y), 18.0, ui.theme.accent),
+            Item::Start => ui.logo(&self.config.taskbar, (x, y), 18.0),
             Item::Windows => {
                 let count = self.shown_apps();
                 let apps: Vec<_> = (self.config.taskbar.pinned.iter().take(count))
@@ -434,6 +435,63 @@ impl Settings {
             }
             Item::Space | Item::Line => ui.icon(item_icon(item), (x, y), 16.0, ui.theme.text_dim),
             _ => ui.icon(item_icon(item), (x, y), 16.0, ui.theme.text),
+        }
+    }
+
+    /// The logo on the Start button. Also on the page of the Start menu.
+    pub fn logo_rows(&mut self, ui: &mut Ui, rows: &mut Rows) {
+        let taskbar = &mut self.config.taskbar;
+        let linux = distribution("NAME").unwrap_or_else(|| "Linux".into());
+        let labels = [
+            linux,
+            t("Squares", "Čtverce").into(),
+            t("Your own picture…", "Vlastní obrázek…").into(),
+        ];
+        let current = match taskbar.start_logo.as_str() {
+            _ if self.own_logo => 2,
+            "distribution" => 0,
+            "squares" => 1,
+            _ => 2,
+        };
+        let mut chosen = current;
+        if rows.select(ui, t("Logo", "Logo"), &labels, &mut chosen) {
+            self.own_logo = chosen == 2;
+            match chosen {
+                0 => taskbar.start_logo = "distribution".into(),
+                1 => taskbar.start_logo = "squares".into(),
+                _ => {}
+            }
+        }
+        if current == 2 {
+            let text = t("Picture", "Obrázek");
+            let help = t(
+                "The path of an svg or png. Enter saves it.",
+                "Cesta k svg nebo png. Uloží se Enterem.",
+            );
+            if rows.field(ui, text, help, "/home/…/logo.svg", &mut self.texts.logo) {
+                let path = full_path(&self.texts.logo);
+                self.status.error = None;
+                if icons::load(&path, 16).is_some() {
+                    taskbar.start_logo = path.to_string_lossy().into();
+                    self.own_logo = false;
+                } else {
+                    let text = t("This is no such picture:", "Tohle není takový obrázek:");
+                    self.status.error = Some(format!("{text} {}", path.display()));
+                }
+                ui.memory.again = true;
+            }
+            rows.message(ui, &self.status);
+        }
+        let plain = match self.config.look.dark {
+            true => t("White", "Bílá"),
+            false => t("Black", "Černá"),
+        };
+        let labels = [plain, t("Accent", "Zvýraznění"), t("Original", "Původní")];
+        let colors = [LogoColor::Plain, LogoColor::Accent, LogoColor::Original];
+        let mut chosen = taskbar.start_logo_color as usize;
+        let text = t("Color of the logo", "Barva loga");
+        if rows.choices(ui, text, "", &labels, &mut chosen) {
+            taskbar.start_logo_color = colors[chosen];
         }
     }
 
@@ -486,6 +544,7 @@ impl Settings {
             _ => {}
         }
         match item {
+            Item::Start => self.logo_rows(ui, rows),
             Item::Battery => {
                 let text = t("Percentage", "Procenta");
                 rows.switch(ui, text, "", &mut self.config.taskbar.battery_percent);
