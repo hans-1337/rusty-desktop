@@ -811,11 +811,21 @@ impl State {
             }
 
             Action::Move(direction) => {
-                let res = self
-                    .common
-                    .shell
-                    .write()
-                    .move_current_element(direction, seat);
+                let res = {
+                    let mut shell = self.common.shell.write();
+                    let loop_handle = &self.common.event_loop_handle;
+                    if shell.snap_focused_window(direction, seat, loop_handle) {
+                        return;
+                    }
+                    if matches!(direction, Direction::Up)
+                        && let Some(target) = shell.restore_last_minimized(seat, loop_handle)
+                    {
+                        std::mem::drop(shell);
+                        Shell::set_focus(self, Some(&target), seat, Some(serial), true);
+                        return;
+                    }
+                    shell.move_current_element(direction, seat)
+                };
                 match res {
                     MoveResult::MoveFurther(_move_further) => {
                         if let Some(last_mod_serial) = seat.last_modifier_change_for(backend_id) {

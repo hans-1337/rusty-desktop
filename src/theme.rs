@@ -2,6 +2,8 @@
 
 // update a Arc<Mutex<Theme>> in the state on change of the theme and mark all interfaces for a redraw.
 
+use std::sync::Arc;
+
 use calloop::LoopHandle;
 use cosmic::cosmic_theme::{Theme, ThemeMode, palette};
 
@@ -20,8 +22,22 @@ pub(crate) fn active_window_hint(theme: &Theme) -> palette::Srgba {
     }
 }
 
-pub fn watch_theme(handle: LoopHandle<'_, State>) -> Result<(), cosmic_config::Error> {
+/// The theme for dark or light mode. Without any theme files, light mode would be
+/// dark as well, because that is the default for all missing values.
+pub(crate) fn load_theme() -> cosmic::Theme {
     let theme = cosmic::theme::system_preference();
+    let is_dark =
+        ThemeMode::config().map_or(true, |mode| ThemeMode::is_dark(&mode).unwrap_or(true));
+    if is_dark || !theme.cosmic().is_dark {
+        return theme;
+    }
+    let mut light = Theme::light_default();
+    light.window_hint = theme.cosmic().window_hint;
+    cosmic::Theme::system(Arc::new(light))
+}
+
+pub fn watch_theme(handle: LoopHandle<'_, State>) -> Result<(), cosmic_config::Error> {
+    let theme = load_theme();
     cosmic::icon_theme::set_default(theme.cosmic().icon_theme.clone());
 
     let (ping_tx, ping_rx) = calloop::ping::make_ping().unwrap();
@@ -30,12 +46,12 @@ pub fn watch_theme(handle: LoopHandle<'_, State>) -> Result<(), cosmic_config::E
     let config_light_helper = Theme::light_config()?;
 
     if let Err(e) = handle.insert_source(ping_rx, move |_, _, state| {
-        let new_theme = cosmic::theme::system_preference();
+        let new_theme = load_theme();
 
         let icon_theme_changed =
             state.common.theme.cosmic().icon_theme != new_theme.cosmic().icon_theme;
 
-        if theme.theme_type != new_theme.theme_type {
+        if state.common.theme.theme_type != new_theme.theme_type {
             state.common.theme = new_theme;
             let theme = state.common.theme.clone();
             let mut workspace_guard = state.common.workspace_state.update();

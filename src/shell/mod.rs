@@ -120,7 +120,10 @@ use self::{
         window_items,
     },
     layout::{
-        floating::{FloatingLayout, ResizeState},
+        floating::{
+            FloatingLayout, ResizeState,
+            keyboard_snap::{self, Placement, SnapAction},
+        },
         tiling::{NodeDesc, ResizeForkGrab, TilingLayout},
     },
 };
@@ -1730,7 +1733,7 @@ impl Common {
 
 impl Shell {
     pub fn new(config: &Config) -> Self {
-        let theme = cosmic::theme::system_preference();
+        let theme = crate::theme::load_theme();
 
         let tiling_exceptions = layout::TilingExceptions::new(config.tiling_exceptions.iter());
 
@@ -4373,6 +4376,118 @@ impl Shell {
 
             next.map(|elem| FocusResult::Some(KeyboardFocusTarget::Element(elem.clone())))
                 .unwrap_or(FocusResult::None)
+        }
+    }
+
+    /// Snaps the focused window like Windows does for Super + arrow keys, see
+    /// [`keyboard_snap`] for the rules.
+    ///
+    /// Returns `false` for windows this doesn't apply to: fullscreen windows,
+    /// stacks and windows managed by the tiling layout.
+    #[must_use]
+    pub fn snap_focused_window(
+        &mut self,
+        direction: Direction,
+        seat: &Seat<State>,
+        loop_handle: &LoopHandle<'static, State>,
+    ) -> bool {
+        let Some(output) = seat.focused_output() else {
+            return false;
+        };
+        let workspace = self.active_space(&output).unwrap();
+        let Some(FocusTarget::Window(mapped)) = workspace.focus_stack.get(seat).last().cloned()
+        else {
+            return false;
+        };
+        let has_keyboard_focus = match seat.get_keyboard().unwrap().current_focus() {
+            Some(KeyboardFocusTarget::Element(element)) => element == mapped,
+            Some(KeyboardFocusTarget::Popup(_)) => true,
+            _ => false,
+        };
+        if !has_keyboard_focus || mapped.is_stack() {
+            return false;
+        }
+
+        let maximized_from = mapped
+            .maximized_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.original_layer);
+        if workspace.is_tiled(&mapped.active_window())
+            || maximized_from == Some(ManagedLayer::Tiling)
+        {
+            return false;
+        }
+
+        let placement = if maximized_from.is_some() {
+            Placement::Maximized
+        } else {
+            match *mapped.floating_tiled.lock().unwrap() {
+                Some(corners) => Placement::Snapped(corners),
+                None => Placement::Free,
+            }
+        };
+
+        match keyboard_snap::next(placement, direction) {
+            SnapAction::Snap(corners) => {
+                if let Some(layer) = self.floating_layer_of(&mapped) {
+                    layer.snap_animated(&mapped, corners);
+                }
+            }
+            SnapAction::Restore if placement == Placement::Maximized => {
+                self.unmaximize_request(&mapped, ModalBehavior::Block);
+            }
+            SnapAction::Restore => {
+                if let Some(layer) = self.floating_layer_of(&mapped) {
+                    layer.unsnap(&mapped);
+                }
+            }
+            SnapAction::Maximize => {
+                self.maximize_request(&mapped, seat, true, loop_handle, ModalBehavior::Block);
+            }
+            SnapAction::Minimize => {
+                self.minimize_request(&mapped.active_window(), ModalBehavior::Block);
+            }
+            SnapAction::Keep => {}
+        }
+        true
+    }
+
+    /// Brings back the window that was minimized last, if no other window is
+    /// focused. Returns the window to focus.
+    #[must_use]
+    pub fn restore_last_minimized(
+        &mut self,
+        seat: &Seat<State>,
+        loop_handle: &LoopHandle<'static, State>,
+    ) -> Option<KeyboardFocusTarget> {
+        // Not `focused_output`, that one needs a focused window.
+        let output = seat.active_output();
+        let workspace = self.active_space(&output)?;
+        if workspace.focus_stack.get(seat).last().is_some() {
+            return None;
+        }
+        let window = workspace.minimized_windows.last()?.mapped()?.clone();
+        self.unminimize_request(&window.active_window(), seat, loop_handle);
+        Some(KeyboardFocusTarget::Element(window))
+    }
+
+    fn floating_layer_of(&mut self, mapped: &CosmicMapped) -> Option<&mut FloatingLayout> {
+        if self
+            .workspaces
+            .sets
+            .values()
+            .any(|set| set.sticky_layer.mapped().any(|m| m == mapped))
+        {
+            self.workspaces
+                .sets
+                .values_mut()
+                .map(|set| &mut set.sticky_layer)
+                .find(|layer| layer.mapped().any(|m| m == mapped))
+        } else {
+            self.space_for_mut(mapped)
+                .map(|workspace| &mut workspace.floating_layer)
         }
     }
 

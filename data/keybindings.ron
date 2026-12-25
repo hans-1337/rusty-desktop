@@ -6,10 +6,10 @@
     (modifiers: [Super], key: "q"): Close,
     (modifiers: [Alt], key: "F4"): Close,
 
-    (modifiers: [Super], key: "Left"): Focus(Left),
-    (modifiers: [Super], key: "Right"): Focus(Right),
-    (modifiers: [Super], key: "Up"): Focus(Up),
-    (modifiers: [Super], key: "Down"): Focus(Down),
+    (modifiers: [Super], key: "Left"): Move(Left),
+    (modifiers: [Super], key: "Right"): Move(Right),
+    (modifiers: [Super], key: "Up"): Move(Up),
+    (modifiers: [Super], key: "Down"): Move(Down),
     (modifiers: [Super], key: "h"): Focus(Left),
     (modifiers: [Super], key: "j"): Focus(Down),
     (modifiers: [Super], key: "k"): Focus(Up),
@@ -103,6 +103,7 @@
     (modifiers: [Super], key: "t"): System(Terminal),
 
     (modifiers: [Super], key: "a"): System(AppLibrary),
+    (modifiers: [Super], key: "n"): Spawn("taskbar notifications"),
     (modifiers: [Super], key: "w"): System(WorkspaceOverview),
     (modifiers: [Super], key: "slash"): System(Launcher),
     (modifiers: [Super]): System(Launcher),

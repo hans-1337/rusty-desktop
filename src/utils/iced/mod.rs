@@ -415,7 +415,9 @@ impl<P: Program + Send + 'static> IcedElement<P> {
 
     pub fn set_theme(&self, theme: cosmic::Theme) {
         let mut guard = self.0.lock().unwrap();
-        guard.theme = theme.clone();
+        guard.theme = theme;
+        // Otherwise the old colors stay until something else changes.
+        guard.update(true);
     }
 
     pub fn force_redraw(&self) {

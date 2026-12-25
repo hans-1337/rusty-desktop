@@ -53,6 +53,7 @@ use self::stack::MoveResult;
 pub use self::surface::CosmicSurface;
 pub mod stack;
 pub use self::stack::CosmicStack;
+mod titlebar;
 pub mod window;
 pub use self::window::CosmicWindow;
 pub mod resize_indicator;

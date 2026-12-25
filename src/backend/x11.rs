@@ -361,17 +361,34 @@ pub fn init_backend(
         surfaces: Vec::new(),
     });
 
-    let output = state
-        .backend
-        .x11()
-        .add_window(event_loop.handle())
-        .with_context(|| "Failed to create wl_output")?;
+    // More than one window, to try out how several monitors behave.
+    let count = std::env::var("COSMIC_X11_SCREENS")
+        .ok()
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let mut outputs = Vec::with_capacity(count);
+    for index in 0..count {
+        let output = state
+            .backend
+            .x11()
+            .add_window(event_loop.handle())
+            .with_context(|| "Failed to create wl_output")?;
+        if let Some(config) = output.user_data().get::<RefCell<OutputConfig>>() {
+            let mut config = config.borrow_mut();
+            // Next to each other.
+            config.position = (index as u32 * config.mode.0.0 as u32, 0);
+        }
+        outputs.push(output);
+    }
     state
         .common
         .output_configuration_state
-        .add_heads(std::iter::once(&output));
+        .add_heads(outputs.iter());
     {
-        state.common.add_output(&output);
+        for output in &outputs {
+            state.common.add_output(output);
+        }
         if let Err(err) = state.common.config.read_outputs(
             &mut state.common.output_configuration_state,
             &mut state.backend,

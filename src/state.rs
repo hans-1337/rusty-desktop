@@ -797,7 +797,7 @@ impl State {
                 ei_pointer_buttons: std::collections::HashMap::new(),
 
                 kiosk_child: None,
-                theme: cosmic::theme::system_preference(),
+                theme: crate::theme::load_theme(),
 
                 compositor_state,
                 corner_radius_state,

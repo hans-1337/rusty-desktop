@@ -50,6 +50,7 @@ use crate::{
 };
 
 mod grabs;
+pub mod keyboard_snap;
 pub use self::grabs::*;
 
 pub const ANIMATION_DURATION: Duration = Duration::from_millis(200);
@@ -1742,6 +1743,68 @@ impl FloatingLayout {
         let output = self.space.outputs().next().unwrap();
         mapped.set_geometry(snapped_geo.to_global(output));
         mapped.configure();
+    }
+
+    /// Animates a window into one half or corner of the screen, remembering where
+    /// it was so [`Self::unsnap`] can bring it back.
+    pub fn snap_animated(&mut self, mapped: &CosmicMapped, corners: TiledCorners) {
+        let Some(visible) = self.take_visible_geometry(mapped) else {
+            return;
+        };
+
+        let maximized_state = mapped.maximized_state.lock().unwrap().take();
+        mapped.set_maximized(false);
+
+        let previous_snap = mapped.floating_tiled.lock().unwrap().replace(corners);
+        let was_snapped = previous_snap.is_some()
+            || maximized_state
+                .as_ref()
+                .is_some_and(|state| state.original_snapped.is_some());
+        if !was_snapped {
+            let restore_to = maximized_state
+                .map(|state| state.original_geometry)
+                .or_else(|| self.space.element_geometry(mapped).map(RectExt::as_local));
+            *mapped.last_geometry.lock().unwrap() = restore_to;
+        }
+
+        mapped.moved_since_mapped.store(true, Ordering::SeqCst);
+        let geometry = self.snapped_geometry(&corners);
+        self.map_internal(
+            mapped.clone(),
+            Some(geometry.loc),
+            Some(geometry.size.as_logical()),
+            Some(visible),
+        );
+    }
+
+    /// Animates a snapped window back to the size and position it had before.
+    pub fn unsnap(&mut self, mapped: &CosmicMapped) {
+        let Some(visible) = self.take_visible_geometry(mapped) else {
+            return;
+        };
+        *mapped.floating_tiled.lock().unwrap() = None;
+
+        let previous = *mapped.last_geometry.lock().unwrap();
+        self.map_internal(
+            mapped.clone(),
+            previous.map(|geo| geo.loc),
+            previous.map(|geo| geo.size.as_logical()),
+            Some(visible),
+        );
+    }
+
+    /// Where a window is currently drawn. Stops its animation, so that a new one
+    /// can continue from there.
+    fn take_visible_geometry(&mut self, mapped: &CosmicMapped) -> Option<Rectangle<i32, Local>> {
+        let current = self.space.element_geometry(mapped).map(RectExt::as_local)?;
+        let Some(animation) = self.animations.remove(mapped) else {
+            return Some(current);
+        };
+
+        let output = self.space.outputs().next().unwrap().clone();
+        let non_exclusive = layer_map_for_output(&output).non_exclusive_zone();
+        let snapped = *mapped.floating_tiled.lock().unwrap();
+        Some(animation.geometry(non_exclusive, current, snapped.as_ref(), self.gaps()))
     }
 
     fn snapped_geometry(&self, corners: &TiledCorners) -> Rectangle<i32, Local> {

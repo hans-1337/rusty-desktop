@@ -68,7 +68,8 @@ use wayland_backend::server::ObjectId;
 
 use super::CosmicSurface;
 
-pub const SSD_HEIGHT: i32 = 36;
+/// Height of the title bar, see `titlebar.rs` for its look.
+pub const SSD_HEIGHT: i32 = 32;
 pub const RESIZE_BORDER: i32 = 10;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -85,13 +86,13 @@ impl fmt::Debug for CosmicWindow {
 #[derive(Debug)]
 pub struct CosmicWindowInternal {
     pub(super) window: CosmicSurface,
-    activated: bool,
+    pub(super) activated: bool,
     /// TODO: This needs to be per seat
     pointer_entered: Option<Focus>,
-    last_title: String,
+    pub(super) last_title: String,
     tiled: bool,
-    theme: cosmic::Theme,
-    appearance_conf: AppearanceConfig,
+    pub(super) theme: cosmic::Theme,
+    pub(super) appearance_conf: AppearanceConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -846,27 +847,7 @@ pub struct DefaultDecorations;
 
 impl Decorations<CosmicWindowInternal, Message> for DefaultDecorations {
     fn view(&self, win: &CosmicWindowInternal) -> cosmic::Element<'_, Message> {
-        let sharp_corners = win.window.is_maximized(false)
-            || (win.is_tiled() && !win.appearance_conf.clip_tiled_windows);
-
-        let mut header = cosmic::widget::header_bar()
-            .title(win.last_title.clone())
-            .on_drag(Message::DragStart)
-            .on_close(Message::Close)
-            .focused(win.window.is_activated(false))
-            .on_double_click(Message::Maximize)
-            .on_right_click(Message::Menu)
-            .is_ssd(true)
-            .sharp_corners(sharp_corners);
-
-        if cosmic::config::show_minimize() {
-            header = header.on_minimize(Message::Minimize)
-        }
-        if cosmic::config::show_maximize() {
-            header = header.on_maximize(Message::Maximize)
-        }
-
-        header.into()
+        super::titlebar::view(win)
     }
 }
 
@@ -899,12 +880,14 @@ impl SpaceElement for CosmicWindow {
     }
     fn set_activate(&self, activated: bool) {
         if self.0.with_program(|p| p.activated != activated) {
-            SpaceElement::set_activate(&self.0, activated);
-            self.0.force_redraw();
+            // Set this first, the title bar's colors depend on it.
             self.0.with_program(|p| {
                 p.activated = activated;
                 SpaceElement::set_activate(&p.window, activated);
             });
+            SpaceElement::set_activate(&self.0, activated);
+            self.0.force_update();
+            self.0.force_redraw();
         }
     }
     #[profiling::function]
