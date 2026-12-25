@@ -7,7 +7,14 @@ parts=$home/lib/rusty-desktop
 # The window manager runs this script a second time when it is ready.
 if [ "$1" = --taskbar ]; then
     unset XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID
-    [ -n "$RUSTY_DESKTOP_IN_WINDOW" ] || systemctl --user start rusty-desktop.target
+    if [ -z "$RUSTY_DESKTOP_IN_WINDOW" ]; then
+        systemctl --user start rusty-desktop.target
+        # If KDE's password store is installed, it got the password at login, but
+        # it stays locked until the desktop tells it to start.
+        for unlock in /usr/lib/pam_kwallet_init /usr/share/libpam-kwallet-common/pam_kwallet_init; do
+            [ -x "$unlock" ] && "$unlock" &
+        done
+    fi
     # After a crash, the taskbar comes back.
     while kill -0 "$PPID" 2>/dev/null; do
         "$parts/taskbar"
