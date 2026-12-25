@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Rusty Desktop
+Comment=A light desktop with a taskbar and a Start menu
+Comment[cs]=Lehké prostředí s hlavním panelem a nabídkou Start
+Exec=@PREFIX@/bin/rusty-desktop
+Type=Application
+DesktopNames=rusty-desktop

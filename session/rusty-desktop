@@ -1,0 +1,45 @@
+#!/bin/bash
+# Starts the desktop. The login screen runs this, but it also works from a text
+# console. Inside another desktop, it opens in a window.
+home=$(dirname "$(dirname "$(readlink -f "$0")")")
+parts=$home/lib/rusty-desktop
+
+# The window manager runs this script a second time when it is ready.
+if [ "$1" = --taskbar ]; then
+    unset XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID
+    [ -n "$RUSTY_DESKTOP_IN_WINDOW" ] || systemctl --user start rusty-desktop.target
+    # After a crash, the taskbar comes back.
+    while kill -0 "$PPID" 2>/dev/null; do
+        "$parts/taskbar"
+        sleep 1
+    done
+    exit
+fi
+
+if [ -n "$WAYLAND_DISPLAY$DISPLAY" ]; then
+    export RUSTY_DESKTOP_IN_WINDOW=1
+    # Otherwise, notifications would appear on the desktop outside.
+    [ -n "$RUSTY_DESKTOP_BUS" ] || RUSTY_DESKTOP_BUS=1 exec dbus-run-session -- "$0" "$@"
+    # "Shut down" in the Start menu does nothing.
+    export DESKTOP_TEST=1
+else
+    # The language, PATH and so on.
+    source /etc/profile
+    export XDG_SESSION_TYPE=wayland
+fi
+export XDG_CURRENT_DESKTOP=rusty-desktop
+# The keyboard shortcuts run "taskbar ...".
+export PATH=$parts:$PATH
+# Default shortcuts and window rules, separate from those of COSMIC.
+export XDG_DATA_DIRS=$home/share/rusty-desktop:$home/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
+# "exec": the script notices when the window manager ends, as that is its parent then.
+export DESKTOP_STARTUP="exec '$home/bin/rusty-desktop' --taskbar"
+
+if [ -n "$RUSTY_DESKTOP_IN_WINDOW" ]; then
+    COSMIC_BACKEND=winit exec "$parts/cosmic-comp"
+fi
+systemctl --user import-environment XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_DATA_DIRS PATH
+"$parts/cosmic-comp"
+systemctl --user stop rusty-desktop.target
+systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    XDG_DATA_DIRS

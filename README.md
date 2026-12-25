@@ -1,31 +1,129 @@
-# cosmic-comp
-Compositor for the COSMIC desktop environment
+# Rusty Desktop
 
-## Development
+A light desktop for Linux, written in Rust. It behaves like Windows 10 and 11: a taskbar, a Start
+menu, windows that snap to halves and corners. It doesn't need KDE or GNOME, and every part can be
+replaced by another program.
 
-This project uses [just](https://github.com/casey/just) as a command runner.
+![Dark mode with the Start menu](docs/dark.png)
+![Light mode with the taskbar on the left side](docs/light-left.png)
 
-### Available Commands
+> **This is an early version.** It is developed on Arch Linux and has mostly been used in a window
+> inside another desktop so far. Keep your current desktop installed until you know that this one
+> works for you.
 
-#### Building
-- `just build-debug` - Compile with debug profile
-- `just build-release` - Compile with release profile (default)
-- `just build-vendored` - Compile release profile with vendored dependencies
-    - Requires vendoring first, which can be done with `just vendor`
+## What it can do
 
-#### Code Quality
-- `just check` - Run clippy linter with pedantic warnings
+- **Taskbar** on any side of the screen. Drag its items to where you want them. It can float, hide,
+  or be only as long as needed.
+- **Start menu** with search, pinned apps, a grid or a list
+- **Windows** with Windows 11 style title bars. Win + arrow keys snap them to halves and corners.
+- **Status icons**: volume and microphone, Wi-Fi, Bluetooth, keyboard layout, battery and performance,
+  background apps such as Steam or Discord
+- **Notifications** with buttons, a list, do not disturb, and rules for each app
+- **Settings** for all of that and for wallpaper, colors, displays, mouse and touchpad, sound, battery
+  health and charge limit, language, time and users
+- English and Czech
 
-#### Installation
-- `just install` - Install binary and configuration files
-- `just install-bare-session` - Install with bare session files (wayland session, systemd units)
-- `just uninstall` - Remove installed files
-- `just uninstall-bare-session` - Remove installed files including bare session files
+## Install
 
-#### Cleanup
-- `just clean` - Run `cargo clean`
-- `just clean-dist` - Run `cargo clean` and remove vendored dependencies
+You need [Rust](https://rustup.rs) and a few libraries. On Arch Linux:
 
-#### Vendoring
-- `just vendor` - Vendor dependencies locally and create vendor.tar
-- `just vendor-extract` - Extract vendored dependencies from vendor.tar
+```bash
+sudo pacman -S --needed base-devel rustup git libinput libdisplay-info seatd mesa libxkbcommon xorg-xwayland
+```
+
+These are for the taskbar and the Settings app. What is missing just doesn't show up:
+
+```bash
+sudo pacman -S --needed libpulse networkmanager bluez upower power-profiles-daemon noto-fonts breeze-icons kitty xdg-desktop-portal-gtk
+```
+
+Then build and install it. The first time, this takes a while:
+
+```bash
+git clone https://github.com/hans-1337/rusty-desktop
+cd rusty-desktop
+./install.sh
+```
+
+Log out and choose **Rusty Desktop** on the login screen. To have a look first, run `rusty-desktop`
+inside your current desktop: it opens in a window.
+
+`./install.sh --uninstall` removes it again.
+
+## Use other programs
+
+Open **Settings → Modules** and choose what does what. It suggests the programs you have installed,
+and any other command works as well.
+
+| Part                   | For example                                     |
+| ---------------------- | ----------------------------------------------- |
+| Taskbar                | Waybar, Ironbar, sfwbar, nwg-panel              |
+| Start menu             | Fuzzel, Wofi, Rofi, Tofi, nwg-drawer            |
+| Notifications          | Mako, Dunst, SwayNotificationCenter, Fnott      |
+| Wallpaper              | swaybg, hyprpaper, wpaperd, awww                |
+| Terminal               | kitty, foot, Alacritty, Ghostty, WezTerm        |
+| Lock screen            | swaylock, hyprlock, gtklock, waylock            |
+| Screenshots            | grim + slurp, Flameshot                         |
+| Administrator password | polkit-gnome, hyprpolkitagent, lxqt-policykit   |
+
+If a program crashes, it is started again. If it doesn't work at all, the built-in part comes back.
+There is no built-in lock screen or screenshot tool yet, so these two need one of the programs above.
+
+The same in `~/.config/desktop/settings.toml`, where changes apply right away:
+
+```toml
+[modules]
+taskbar = "waybar"
+start = "fuzzel"
+notifications = "mako"          # or "default", or "off"
+wallpaper = 'swaybg -m fill -i "$WALLPAPER"'
+also_start = ["nm-applet"]      # starts together with the desktop
+```
+
+A command has to stay open, so leave out options such as `--daemon`.
+
+To suggest one more program in Settings, add a line to [`modules.rs`](desktop/src/modules.rs).
+
+## Shortcuts
+
+| Keys                    | What they do                                 |
+| ----------------------- | -------------------------------------------- |
+| Win                     | Start menu                                   |
+| Win + arrow keys        | Snap, maximize or minimize the window        |
+| Win + N                 | Notifications                                |
+| Win + T                 | Terminal                                     |
+| Win + Esc               | Lock the screen                              |
+| Win + Space             | Next keyboard layout                         |
+| Alt + Tab               | Switch windows                               |
+| Print                   | Screenshot                                   |
+
+They are in [`data/keybindings.ron`](data/keybindings.ron) and
+[`data/system_actions.ron`](data/system_actions.ron).
+
+## Change it
+
+| Folder                                                             | What is in it                        |
+| ------------------------------------------------------------------ | ------------------------------------ |
+| [`desktop/src/bin/taskbar`](desktop/src/bin/taskbar)               | Taskbar, Start menu, notifications   |
+| [`desktop/src/bin/desktop-settings`](desktop/src/bin/desktop-settings) | The Settings app                 |
+| [`desktop/src`](desktop/src)                                       | What both of them share              |
+| [`src`](src)                                                       | The window manager, based on cosmic-comp |
+
+```bash
+cargo build
+cargo build --manifest-path desktop/Cargo.toml
+./dev-window.sh
+```
+
+This opens the desktop in a window. Tests run with `cargo test --manifest-path desktop/Cargo.toml`.
+
+## Credits and license
+
+The window manager is a modified version of
+[cosmic-comp](https://github.com/pop-os/cosmic-comp), which System76 and its contributors make for the
+[COSMIC desktop](https://system76.com/cosmic). Their work is what this project stands on, and their
+commits are part of its history. It is built with [Smithay](https://github.com/Smithay/smithay). This
+project is not affiliated with System76.
+
+Everything is licensed under the [GNU General Public License 3.0](LICENSE).

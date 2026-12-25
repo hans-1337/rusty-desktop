@@ -82,6 +82,15 @@ impl State {
                 warn!(?err, "Failed to setup cosmic-session communication");
             }
 
+            // The session script wants to start the taskbar. Unlike in kiosk
+            // mode, all shortcuts keep working and nothing quits with it.
+            if let Ok(command) = env::var("DESKTOP_STARTUP") {
+                match session::get_env(&self.common) {
+                    Ok(variables) => run_startup(command, variables),
+                    Err(err) => error!(?err, "Couldn't start the rest of the desktop"),
+                }
+            }
+
             self.common.kiosk_child = if let Some(mut command) = self.kiosk_command.take() {
                 // Run command in kiosk mode
                 command.envs(
@@ -282,6 +291,27 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+fn run_startup(command: String, variables: std::collections::HashMap<String, String>) {
+    let mut shell = process::Command::new("/bin/sh");
+    shell
+        .args(["-c", &command])
+        .env_remove("DESKTOP_STARTUP")
+        .envs(variables);
+    unsafe {
+        shell.pre_exec(|| {
+            utils::rlimit::restore_nofile_limit();
+            Ok(())
+        })
+    };
+    match shell.spawn() {
+        // Someone has to wait for it, otherwise a zombie stays.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(err) => error!(?err, "Couldn't run {command}"),
+    }
 }
 
 fn print_help(version: &str, git_rev: &str) {
