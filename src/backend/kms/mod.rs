@@ -221,7 +221,9 @@ pub fn init_backend(
             ?err,
             "Couldn't enable all found outputs, trying to disable outputs."
         );
-        if let Some(pos) = outputs
+        if state.use_recommended_modes(&outputs) {
+            info!("It works with the recommended modes.");
+        } else if let Some(pos) = outputs
             .iter()
             .position(|o| o.is_internal())
             .or((!outputs.is_empty()).then_some(0))
@@ -685,6 +687,22 @@ impl State {
         }
     }
 
+    /// New screens start with their fastest mode. That may be too much for the cable or the
+    /// graphics card, so this tries the mode that they recommend. Tells whether it worked.
+    fn use_recommended_modes(&mut self, outputs: &[Output]) -> bool {
+        let mut changed = false;
+        for output in outputs {
+            let Some(mode) = output.preferred_mode() else {
+                continue;
+            };
+            let mode = ((mode.size.w, mode.size.h), Some(mode.refresh as u32));
+            let mut config = output.config_mut();
+            changed |= config.mode != mode;
+            config.mode = mode;
+        }
+        changed && self.refresh_output_config().is_ok()
+    }
+
     fn refresh_devices(&mut self, refresh_primary: bool, added_outputs: Vec<Output>) {
         {
             let backend = self.backend.kms();
@@ -701,6 +719,9 @@ impl State {
 
         if let Err(err) = self.refresh_output_config() {
             warn!("Unable to load output config: {}", err);
+            if self.use_recommended_modes(&added_outputs) {
+                return;
+            }
             if !added_outputs.is_empty() {
                 for output in added_outputs {
                     output.config_mut().enabled = OutputState::Disabled;

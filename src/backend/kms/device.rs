@@ -37,7 +37,7 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{LoopHandle, RegistrationToken},
-        drm::control::{Device as ControlDevice, ModeTypeFlags, connector, crtc},
+        drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector, crtc},
         gbm::BufferObjectFlags as GbmBufferFlags,
         rustix::fs::{Dev as dev_t, OFlags},
         wayland_server::DisplayHandle,
@@ -1282,6 +1282,22 @@ fn populate_modes(
     output.set_preferred(output_mode);
 
     if new_config {
+        // Many screens recommend 60 Hz although they can do 144. So a new one starts with the
+        // fastest mode of the recommended size. If that fails, see `State::use_recommended_modes`.
+        let is_plain =
+            |mode: &&Mode| !(mode.flags()).intersects(ModeFlags::INTERLACE | ModeFlags::DBLSCAN);
+        let fastest = (conn_info.modes().iter())
+            .filter(|other| other.size() == mode.size())
+            .filter(is_plain)
+            .max_by_key(|mode| drm_helpers::calculate_refresh_rate(**mode))
+            .copied()
+            .unwrap_or(mode);
+        let refresh_rate = drm_helpers::calculate_refresh_rate(fastest);
+        let output_mode = OutputMode {
+            refresh: refresh_rate as i32,
+            ..output_mode
+        };
+
         let scale = conn_info
             .size()
             .map(|size| calculate_scale(conn_info.interface(), size, mode.size()))
