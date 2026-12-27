@@ -11,7 +11,10 @@ use desktop::{
     lang::t,
     modules::Module,
     panels::battery_icon,
-    system::{locale::short_layout, power::Battery},
+    system::{
+        locale::short_layout,
+        power::{Battery, is_laptop},
+    },
     theme::with_opacity,
     ui::{Align, Kind, Response, SMALL, TEXT, Ui},
 };
@@ -250,7 +253,9 @@ impl Settings {
         rows.y += 26.0;
         let (mut x, mut y) = (place.x, rows.y);
         for item in Item::ALL {
-            if !item.many() && self.config.taskbar.find(item).is_some() {
+            // A desktop computer has no battery that could be shown.
+            let useless = item == Item::Battery && !is_laptop();
+            if useless || !item.many() && self.config.taskbar.find(item).is_some() {
                 continue;
             }
             let name = item_name(item);

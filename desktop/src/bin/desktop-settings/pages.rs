@@ -4,17 +4,19 @@
 
 use chrono::Local;
 use desktop::{
+    app_settings::Kind,
     canvas::Rect,
     config::{Config, Language, Layout},
     lang::t,
     modules::Module,
     panels,
-    system::{audio::Which, locale},
+    system::{audio::Which, locale, power::is_laptop},
     ui::{Align, TEXT, Ui},
 };
 
 use crate::{
     Settings,
+    apps::APPS,
     rows::{Rows, plain},
 };
 
@@ -24,13 +26,17 @@ pub enum Page {
     Bluetooth,
     #[default]
     Look,
+    Wallpaper,
+    Widgets,
     Taskbar,
     Start,
     DesktopMenu,
+    Screenshot,
     Notifications,
     Displays,
     Devices,
     Sound,
+    Feedback,
     Power,
     Lock,
     Keyboard,
@@ -38,12 +44,23 @@ pub enum Page {
     Users,
     Modules,
     About,
+    /// Of another app: which one, and which of its pages.
+    App(usize, usize),
 }
 
 impl Page {
     /// By the name that the taskbar uses.
     pub fn find(name: &str) -> Page {
+        // "rex", or "rex/1" for its second page.
+        let (app, page) = name.split_once('/').unwrap_or((name, "0"));
+        if let Some(app) = APPS.iter().position(|other| other.command == app) {
+            return Page::App(app, page.parse().unwrap_or(0));
+        }
         match name {
+            "wallpaper" => Page::Wallpaper,
+            "widgets" => Page::Widgets,
+            "feedback" => Page::Feedback,
+            "screenshot" => Page::Screenshot,
             "network" => Page::Network,
             "bluetooth" => Page::Bluetooth,
             "taskbar" => Page::Taskbar,
@@ -68,21 +85,31 @@ impl Page {
         match self {
             Page::Network => ("wifi-2", "Wi-Fi"),
             Page::Bluetooth => ("bluetooth", "Bluetooth"),
-            Page::Look => ("picture", t("Personalization", "Přizpůsobení")),
+            Page::Look => ("palette", t("Colors and style", "Barvy a styl")),
+            Page::Wallpaper => ("picture", t("Wallpaper", "Tapeta")),
+            Page::Widgets => ("widgets", t("Widgets", "Widgety")),
             Page::Taskbar => ("taskbar", t("Taskbar", "Hlavní panel")),
             Page::Start => ("start", t("Start menu", "Nabídka Start")),
-            Page::DesktopMenu => ("desktop", t("Desktop", "Plocha")),
+            Page::DesktopMenu => ("desktop", t("Icons and menu", "Ikony a nabídka")),
             Page::Notifications => ("bell", t("Notifications", "Oznámení")),
             Page::Displays => ("display", t("Displays", "Obrazovky")),
-            Page::Devices => ("mouse", t("Devices", "Zařízení")),
+            Page::Devices => ("mouse", t("Mouse and touchpad", "Myš a touchpad")),
             Page::Sound => ("volume", t("Sound", "Zvuk")),
-            Page::Power => ("battery", t("Battery and power", "Baterie a výkon")),
+            Page::Screenshot => ("camera", t("Screenshots", "Snímky obrazovky")),
+            Page::Feedback => ("popup", t("Pop-ups and sounds", "Okénka a zvuky")),
+            Page::Power if !is_laptop() => ("bolt", t("Performance", "Výkon")),
+            Page::Power => ("battery", t("Battery and performance", "Baterie a výkon")),
             Page::Lock => ("lock", t("Lock and sleep", "Zámek a spánek")),
             Page::Keyboard => ("keyboard", t("Language and keyboard", "Jazyk a klávesnice")),
             Page::Time => ("clock", t("Date and time", "Datum a čas")),
             Page::Users => ("users", t("Users", "Uživatelé")),
             Page::Modules => ("modules", t("Modules", "Moduly")),
             Page::About => ("info", t("About", "O systému")),
+            Page::App(app, page) => {
+                let app = &APPS[app];
+                let name = app.pages.get(page).map_or("", |page| page.name.get());
+                (app_icon(&app.icon), name)
+            }
         }
     }
 
@@ -101,12 +128,34 @@ impl Page {
             Page::Look => &[
                 ("Dark mode", "Tmavý režim"),
                 ("Accent color", "Barva zvýraznění"),
-                ("Wallpaper", "Tapeta"),
-                ("Background picture", "Obrázek na pozadí"),
                 ("Font", "Písmo"),
                 ("Round corners", "Zaoblené rohy"),
                 ("Icon theme", "Motiv ikon"),
             ],
+            Page::Wallpaper => &[
+                ("Background picture", "Obrázek na pozadí"),
+                ("Moving wallpaper", "Pohyblivá tapeta"),
+                ("Video as a wallpaper", "Video jako tapeta"),
+            ],
+            Page::Widgets => &[
+                ("Clock on the wallpaper", "Hodiny na tapetě"),
+                ("Calendar on the wallpaper", "Kalendář na tapetě"),
+                (
+                    "Processor and memory widget",
+                    "Widget s procesorem a pamětí",
+                ),
+            ],
+            Page::Feedback => &[
+                ("Pop-up for the volume", "Okénko pro hlasitost"),
+                ("Sound when the volume changes", "Zvuk při změně hlasitosti"),
+                ("Your own sounds", "Vlastní zvuky"),
+                ("Keyboard light", "Podsvícení klávesnice"),
+            ],
+            Page::Screenshot => &[
+                ("Picture of the screen", "Fotka obrazovky"),
+                ("Print key", "Klávesa Print Screen"),
+            ],
+            Page::App(..) => &[],
             Page::Taskbar => &[
                 ("Move items of the taskbar", "Přesunout prvky panelu"),
                 ("Taskbar position", "Umístění panelu"),
@@ -156,6 +205,7 @@ impl Page {
                 ("Microphone", "Mikrofon"),
                 ("Speakers and headphones", "Reproduktory a sluchátka"),
             ],
+            Page::Power if !is_laptop() => &[("Performance", "Výkon")],
             Page::Power => &[
                 ("Battery health", "Zdraví baterie"),
                 ("Charge limit", "Limit nabíjení"),
@@ -211,54 +261,114 @@ impl Page {
     }
 }
 
+/// Some pages that belong together.
+pub struct Category {
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub pages: Vec<Page>,
+    pub is_app: bool,
+}
+
 /// The list on the left side of the window.
-pub fn sections() -> [(&'static str, &'static [Page]); 4] {
-    [
+pub fn categories() -> Vec<Category> {
+    let own: [(&str, &str, &[Page]); 8] = [
         (
+            "wifi-2",
             t("Connections", "Připojení"),
             &[Page::Network, Page::Bluetooth],
         ),
         (
+            "palette",
             t("Appearance", "Vzhled"),
+            &[Page::Look, Page::Wallpaper, Page::Widgets],
+        ),
+        (
+            "taskbar",
+            t("Desktop", "Plocha"),
             &[
-                Page::Look,
                 Page::Taskbar,
                 Page::Start,
                 Page::DesktopMenu,
-                Page::Notifications,
+                Page::Screenshot,
             ],
         ),
         (
-            t("Hardware", "Hardware"),
-            &[Page::Displays, Page::Devices, Page::Sound, Page::Power],
+            "volume",
+            t("Sound and notifications", "Zvuk a oznámení"),
+            &[Page::Sound, Page::Feedback, Page::Notifications],
         ),
         (
+            "display",
+            t("Displays and devices", "Obrazovky a zařízení"),
+            &[Page::Displays, Page::Devices],
+        ),
+        (
+            if is_laptop() { "battery" } else { "bolt" },
+            t("Power and lock", "Napájení a zámek"),
+            &[Page::Power, Page::Lock],
+        ),
+        (
+            "clock",
+            t("Language and time", "Jazyk a čas"),
+            &[Page::Keyboard, Page::Time],
+        ),
+        (
+            "info",
             t("System", "Systém"),
-            &[
-                Page::Lock,
-                Page::Keyboard,
-                Page::Time,
-                Page::Users,
-                Page::Modules,
-                Page::About,
-            ],
+            &[Page::Users, Page::Modules, Page::About],
         ),
-    ]
+    ];
+    let own = own.map(|(icon, name, pages)| Category {
+        icon,
+        name,
+        pages: pages.to_vec(),
+        is_app: false,
+    });
+    let apps = APPS.iter().enumerate().map(|(index, app)| Category {
+        icon: app_icon(&app.icon),
+        name: &app.name,
+        pages: (0..app.pages.len())
+            .map(|page| Page::App(index, page))
+            .collect(),
+        is_app: true,
+    });
+    own.into_iter().chain(apps).collect()
+}
+
+/// Icons have to be known when the program is built, so not every name works.
+fn app_icon(name: &str) -> &'static str {
+    let known = [
+        "terminal", "files", "folder", "code", "archive", "camera", "tray",
+    ];
+    let icon = known.into_iter().find(|icon| *icon == name);
+    icon.unwrap_or("window")
 }
 
 /// Finds settings by a part of their name.
 pub fn search(text: &str) -> Vec<(Page, &'static str)> {
     let wanted = without_accents(&plain(text));
+    let fits = |name: &str| without_accents(&plain(name)).contains(&wanted);
     let mut found = Vec::new();
-    for page in sections().iter().flat_map(|(_, pages)| pages.iter()) {
-        let (_, name) = page.label();
-        if without_accents(&plain(name)).contains(&wanted) {
-            found.push((*page, name));
-        }
-        for (english, czech) in page.contents() {
-            let fits = |name: &str| without_accents(&plain(name)).contains(&wanted);
-            if fits(english) || fits(czech) {
-                found.push((*page, t(english, czech)));
+    for category in categories() {
+        for page in category.pages {
+            let (_, name) = page.label();
+            // The pages of all apps are called the same, so look for the app.
+            if fits(name) || category.is_app && fits(category.name) {
+                found.push((page, name));
+            }
+            for (english, czech) in page.contents() {
+                if fits(english) || fits(czech) {
+                    found.push((page, t(english, czech)));
+                }
+            }
+            let Page::App(app, index) = page else {
+                continue;
+            };
+            let rows = APPS[app].pages[index].rows.iter();
+            for row in rows.filter(|row| !matches!(row.kind, Kind::Title | Kind::Text)) {
+                if row.name.all().into_iter().any(fits) {
+                    found.push((page, row.name.get()));
+                }
             }
         }
     }
@@ -337,6 +447,11 @@ impl Settings {
             Page::Taskbar => self.taskbar_page(ui, &mut rows),
             Page::Start => self.start_page(ui, &mut rows),
             Page::DesktopMenu => self.desktop_menu_page(ui, &mut rows),
+            Page::Wallpaper => self.wallpaper_page(ui, &mut rows),
+            Page::Widgets => self.widgets_page(ui, &mut rows),
+            Page::Feedback => self.feedback_page(ui, &mut rows),
+            Page::Screenshot => self.screenshot_page(ui, &mut rows),
+            Page::App(app, page) => self.app_page(ui, &mut rows, app, page),
             Page::Sound => {
                 let (status, system) = (&mut self.status, &self.system);
                 for which in [Which::Speaker, Which::Microphone] {
@@ -752,9 +867,20 @@ mod tests {
     }
 
     #[test]
+    fn every_page_is_in_one_category() {
+        let pages: Vec<Page> = (categories().into_iter())
+            .filter(|category| !category.is_app)
+            .flat_map(|category| category.pages)
+            .collect();
+        let different: std::collections::HashSet<_> = pages.iter().collect();
+        assert_eq!(different.len(), pages.len());
+        assert_eq!(pages.len(), 21);
+    }
+
+    #[test]
     fn searching() {
         let first = |text| search(text).first().map(|(page, _)| *page);
-        assert_eq!(first("wallp"), Some(Page::Look));
+        assert_eq!(first("wallp"), Some(Page::Wallpaper));
         assert_eq!(first("Mys"), Some(Page::Bluetooth));
         assert_eq!(first("rychlost myši"), Some(Page::Devices));
         assert_eq!(first("časové"), Some(Page::Time));

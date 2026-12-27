@@ -15,7 +15,7 @@ use smithay_client_toolkit::{
         },
     },
     seat::{
-        keyboard::{KeyEvent, Keysym},
+        keyboard::{KeyEvent, Keysym, Modifiers},
         pointer::{AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT},
     },
     shm::slot::SlotPool,
@@ -108,6 +108,45 @@ pub fn key(event: &KeyEvent, control: bool) -> (Option<Key>, String) {
         }
     };
     (Some(key), String::new())
+}
+
+/// How a key with all others that are held down is called in settings, such as
+/// "Ctrl+Shift+T". `None` for Ctrl and such alone.
+pub fn shortcut(event: &KeyEvent, modifiers: &Modifiers) -> Option<String> {
+    let key = event.keysym;
+    if key.is_modifier_key() || key == Keysym::ISO_Level3_Shift {
+        return None;
+    }
+    let name = match key {
+        Keysym::ISO_Left_Tab => "Tab".to_string(),
+        Keysym::KP_Enter => "Return".to_string(),
+        // These have two names, and older ones are less clear.
+        Keysym::Page_Up => "Page_Up".to_string(),
+        Keysym::Page_Down => "Page_Down".to_string(),
+        Keysym::KP_Add => "plus".to_string(),
+        Keysym::KP_Subtract => "minus".to_string(),
+        _ => {
+            let name = key.name()?.trim_start_matches("XK_").to_string();
+            // Shift is named separately, so letters are always the same.
+            if name.len() == 1 {
+                name.to_uppercase()
+            } else {
+                name
+            }
+        }
+    };
+    let mut text = String::new();
+    for (held, label) in [
+        (modifiers.ctrl, "Ctrl+"),
+        (modifiers.alt, "Alt+"),
+        (modifiers.logo, "Super+"),
+        (modifiers.shift, "Shift+"),
+    ] {
+        if held {
+            text.push_str(label);
+        }
+    }
+    Some(text + &name)
 }
 
 /// Calls `changed` whenever the settings file changes.

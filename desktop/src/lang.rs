@@ -55,6 +55,49 @@ pub fn month(month: u32) -> &'static str {
     t(ENGLISH[index], CZECH[index])
 }
 
+/// For a date: "26. prosince" instead of "prosinec".
+pub fn month_of(number: u32) -> &'static str {
+    const CZECH: [&str; 12] = [
+        "ledna",
+        "února",
+        "března",
+        "dubna",
+        "května",
+        "června",
+        "července",
+        "srpna",
+        "září",
+        "října",
+        "listopadu",
+        "prosince",
+    ];
+    let index = (number as usize).clamp(1, 12) - 1;
+    t(month(number), CZECH[index])
+}
+
+/// `day` goes from 0 (Monday) to 6.
+pub fn weekday_name(day: usize) -> &'static str {
+    const ENGLISH: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const CZECH: [&str; 7] = [
+        "Pondělí",
+        "Úterý",
+        "Středa",
+        "Čtvrtek",
+        "Pátek",
+        "Sobota",
+        "Neděle",
+    ];
+    t(ENGLISH[day.min(6)], CZECH[day.min(6)])
+}
+
 /// Two letters, `day` goes from 0 (Monday) to 6.
 pub fn weekday(day: usize) -> &'static str {
     const ENGLISH: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];

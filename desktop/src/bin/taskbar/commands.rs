@@ -7,15 +7,18 @@ use std::{env, fs, os::unix::net::UnixDatagram, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use desktop::{
-    config::Config,
+    config::{Choice, Config},
     modules::{self, Module},
-    system::audio::{self, Which},
+    system::{
+        audio::{self, Which},
+        power,
+    },
 };
 use smithay_client_toolkit::reexports::calloop::{
     Interest, LoopHandle, Mode, PostAction, generic::Generic,
 };
 
-use crate::{Taskbar, change_brightness};
+use crate::Taskbar;
 
 /// Every desktop has its own, so that a test window doesn't disturb.
 fn socket() -> PathBuf {
@@ -26,17 +29,19 @@ fn socket() -> PathBuf {
 
 pub fn run(command: &str) -> Result<()> {
     match command {
-        "volume-up" => audio::change_volume(5),
-        "volume-down" => audio::change_volume(-5),
-        "mute" => audio::toggle_mute(Which::Speaker),
-        "mute-mic" => audio::toggle_mute(Which::Microphone),
-        "brightness-up" | "brightness-down" => {
-            change_brightness(if command == "brightness-up" {
-                0.05
-            } else {
-                -0.05
-            });
-            let _ = send("brightness");
+        // The taskbar knows the current state, so it can do these at once, and it
+        // shows them on the screen. Keys should also work without it.
+        "volume-up"
+        | "volume-down"
+        | "mute"
+        | "mute-mic"
+        | "brightness-up"
+        | "brightness-down"
+        | "keyboard-light-up"
+        | "keyboard-light-down" => {
+            if send(command).is_err() {
+                change(command);
+            }
         }
         "start" | "next-layout" | "notifications" | "do-not-disturb" => {
             send(command).context("The taskbar isn't running")?
@@ -51,14 +56,39 @@ pub fn run(command: &str) -> Result<()> {
                 return Err(modules::become_program(Module::Lock));
             }
         }
-        "screenshot" => return Err(modules::become_program(Module::Screenshot)),
+        "screenshot" | "screenshot-window" | "screenshot-screen" => {
+            // Another program can be set for it, or none.
+            match Module::Screenshot.choice(&Config::load().modules) {
+                Choice::Default => send(command).context("The taskbar isn't running")?,
+                Choice::Off => {}
+                Choice::Run(_) => return Err(modules::become_program(Module::Screenshot)),
+            }
+        }
         _ => bail!(
             "Usage: taskbar [start | notifications | do-not-disturb | next-layout | volume-up | \
-             volume-down | mute | mute-mic | brightness-up | brightness-down | terminal | files | \
-             lock | screenshot]"
+             volume-down | mute | mute-mic | brightness-up | brightness-down | keyboard-light-up | \
+             keyboard-light-down | terminal | files | lock | screenshot | \
+             screenshot-window | screenshot-screen]"
         ),
     }
     Ok(())
+}
+
+fn change(command: &str) {
+    let brightness = |by: f32| {
+        if let Some(brightness) = power::brightness() {
+            power::set_brightness(brightness + by);
+        }
+    };
+    match command {
+        "volume-up" => audio::change_volume(5),
+        "volume-down" => audio::change_volume(-5),
+        "mute" => audio::toggle_mute(Which::Speaker),
+        "mute-mic" => audio::toggle_mute(Which::Microphone),
+        "brightness-up" => brightness(0.05),
+        "brightness-down" => brightness(-0.05),
+        light => drop(power::change_keyboard_light(light == "keyboard-light-up")),
+    }
 }
 
 fn send(command: &str) -> std::io::Result<()> {

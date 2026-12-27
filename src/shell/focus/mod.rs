@@ -653,8 +653,8 @@ impl Common {
                             .user_data()
                             .get::<PopupGrabData>()
                             .and_then(|x| x.take())
-                        && !popup_grab.has_ended()
                         && let Some(new) = popup_grab.current_grab()
+                        && (!popup_grab.has_ended() || takes_focus_back(&new, &output))
                     {
                         trace!("restore focus to previous popup grab");
                         std::mem::drop(shell);
@@ -666,9 +666,11 @@ impl Common {
                             Some(SERIAL_COUNTER.next_serial()),
                             false,
                         );
-                        seat.user_data()
-                            .get_or_insert::<PopupGrabData, _>(PopupGrabData::default)
-                            .set(Some(popup_grab));
+                        if !popup_grab.has_ended() {
+                            seat.user_data()
+                                .get_or_insert::<PopupGrabData, _>(PopupGrabData::default)
+                                .set(Some(popup_grab));
+                        }
                         continue;
                     }
                     trace!("Surface dead, focus fixup");
@@ -723,6 +725,21 @@ impl Common {
         }
 
         state.common.shell.write().update_active()
+    }
+}
+
+/// Whether a layer surface gets the keyboard again after its last popup was closed.
+///
+/// Without this, keys such as Delete stop working on the desktop after its context
+/// menu was open. Windows get the focus back through the focus stack.
+fn takes_focus_back(root: &KeyboardFocusTarget, output: &Output) -> bool {
+    match root {
+        KeyboardFocusTarget::LayerSurface(layer) => {
+            layer.alive()
+                && layer.can_receive_keyboard_focus()
+                && layer_map_for_output(output).layers().any(|l| l == layer)
+        }
+        _ => false,
     }
 }
 

@@ -16,7 +16,7 @@ use desktop::{
     ui::{Align, Button, SMALL, Ui, WHEEL_STEP},
 };
 
-use crate::{Taskbar, buttons::Click, popups::Popup};
+use crate::{Taskbar, buttons::Click, osd::Change, popups::Popup};
 
 const GAP: f32 = 4.0;
 /// Between the ends of the bar and its items.
@@ -299,11 +299,15 @@ impl Taskbar {
                     let steps = std::mem::take(&mut ui.input.scroll) / WHEEL_STEP;
                     sound.volume = (sound.volume - 0.02 * steps).clamp(0.0, 1.0);
                     self.system.set_volume(which, sound.volume);
+                    // The icon alone wouldn't show how loud it is now.
+                    if which == Which::Speaker && self.plays_on_taskbar() {
+                        self.changed(Change::Volume);
+                    }
                 }
                 if clicked == Some(Button::Middle) {
-                    sound.muted = !sound.muted;
-                    self.system.set_muted(which, sound.muted);
+                    self.toggle_mute(which);
                 }
+                let sound = self.status.audio.side(which);
                 let icon = match which {
                     Which::Speaker => volume_icon(sound.volume, sound.muted),
                     Which::Microphone => microphone_icon(sound.muted),

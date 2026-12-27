@@ -4,30 +4,36 @@
 //!
 //! - `rows.rs`: rows of settings, with a text and a control
 //! - `pages.rs`: the list of pages, and what is on the simple ones
-//! - `look.rs`, `taskbar.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
+//! - `apps.rs`: pages of other apps, such as our terminal
+//! - `look.rs`, `wallpaper.rs`, `widgets.rs`, `feedback.rs`, `taskbar.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
 //! - this file: the window
 //!
 //! Every change is saved right away to ~/.config/desktop/settings.toml. The
 //! taskbar watches that file, so the change can be seen at once.
 
+mod apps;
 mod desktop_menu;
 mod devices;
 mod displays;
+mod feedback;
 mod lock;
 mod look;
 mod modules;
 mod notifications;
 mod pages;
 mod rows;
+mod screenshot;
 mod taskbar;
 mod users;
+mod wallpaper;
+mod widgets;
 
-use std::{thread, time::Duration};
+use std::{collections::HashMap, thread, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use desktop::{
-    apps::{self, App, SETTINGS_ID},
+    apps::{self as programs, App, SETTINGS_ID},
     canvas::{Fonts, Rect},
     config::{Config, Spot},
     handle_touch,
@@ -43,7 +49,7 @@ use desktop::{
     theme::Theme,
     touch::{self, Touch, Touched},
     ui::{Align, Input, Key, Memory, Painter, SMALL, Ui},
-    wayland::{button, key, scroll, show, watch_config},
+    wayland::{button, key, scroll, shortcut, show, watch_config},
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -92,7 +98,8 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 
-use crate::{devices::Device, displays::Displays, look::Preview, pages::Page, users::Users};
+use crate::wallpaper::{Preview, Scenes};
+use crate::{devices::Device, displays::Displays, pages::Page, users::Users};
 
 const SIZE: (u32, u32) = (1000, 700);
 const SMALLEST: (u32, u32) = (640, 420);
@@ -144,9 +151,10 @@ fn main() -> Result<()> {
         mouse: None,
         touch: Touch::default(),
         keyboard: None,
-        control: false,
+        modifiers: Modifiers::default(),
         closed: false,
         page,
+        side_shows: None,
         texts: Texts::new(&config),
         config,
         status: Status::default(),
@@ -164,7 +172,9 @@ fn main() -> Result<()> {
         lists: Lists::default(),
         sender: lists,
         previews: Vec::new(),
+        scenes: Scenes::default(),
         apps: Vec::new(),
+        app_texts: HashMap::new(),
     };
     settings.open_page(page);
 
@@ -175,9 +185,9 @@ fn main() -> Result<()> {
         let _ = sender.send(Loaded::Clock(locale::clock()));
         let _ = sender.send(Loaded::Zones(locale::time_zones()));
         let _ = sender.send(Loaded::languages());
-        let _ = sender.send(Loaded::Apps(apps::all()));
+        let _ = sender.send(Loaded::Apps(programs::all()));
     });
-    look::load_previews(&settings.sender);
+    wallpaper::load_previews(&settings.sender);
 
     WaylandSource::new(connection, queue)
         .insert(events.handle())
@@ -268,10 +278,12 @@ pub struct Settings {
     mouse: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
     touch: Touch,
     keyboard: Option<WlKeyboard>,
-    control: bool,
+    modifiers: Modifiers,
     closed: bool,
 
     page: Page,
+    /// The one that the list on the left was moved to, and its height then.
+    side_shows: Option<(Page, f32)>,
     config: Config,
     status: Status,
     system: System,
@@ -293,7 +305,10 @@ pub struct Settings {
     texts: Texts,
     /// Pictures that can be the wallpaper.
     previews: Vec<Preview>,
+    scenes: Scenes,
     apps: Vec<App>,
+    /// What is typed on pages of other apps, by the field.
+    app_texts: HashMap<u64, String>,
 }
 
 /// Things to choose from.
@@ -411,7 +426,8 @@ impl Settings {
         self.status.error = None;
         self.texts.search.clear();
         self.texts.layout.clear();
-        self.memory.scroll_to_top();
+        self.app_texts.clear();
+        self.memory.scroll_to_top("page");
         self.memory.again = true;
         match page {
             Page::Network => self.system.read_network(true),
@@ -453,7 +469,7 @@ impl Settings {
             let again = memory.again || self.memory.again;
             if self.memory.again {
                 // Another page was opened.
-                memory.scroll_to_top();
+                memory.scroll_to_top("page");
                 memory.focus = None;
             }
             self.memory = memory;
@@ -483,7 +499,13 @@ impl Settings {
         // Very long lines are hard to read.
         let width = (area.w - 56.0).min(780.0);
         let x = area.x + ((area.w - width) / 2.0).round();
-        let title = Rect::new(x + 2.0, top + 16.0, width, 36.0);
+        // Above the title, the category that the page belongs to.
+        let categories = pages::categories();
+        let category = categories.iter().find(|one| one.pages.contains(&self.page));
+        let name = category.map_or("", |category| category.name);
+        let above = Rect::new(x + 2.0, top + 14.0, width, 18.0);
+        ui.text(above, Align::Left, ui.dim(SMALL), name);
+        let title = Rect::new(x + 2.0, top + 30.0, width, 36.0);
         ui.text(title, Align::Left, ui.bold(23.0), self.page.label().1);
         let end = self.draw_page(ui, x, width, title.bottom() + 14.0);
         ui.end_scroll(end + 20.0);
@@ -497,21 +519,50 @@ impl Settings {
         let mut wanted = None;
         let area = Rect::new(0.0, 48.0, SIDE - 4.0, height - 48.0);
         let mut y = ui.begin_scroll("side", area);
+        let top = y;
+        let mut in_use = None;
         if self.texts.find.trim().is_empty() {
-            for (title, pages) in pages::sections() {
-                y += 5.0;
-                let label = Rect::new(24.0, y, SIDE - 40.0, 20.0);
-                ui.text(label, Align::Left, ui.dim(SMALL), title);
-                y += 21.0;
-                for page in pages {
-                    let row = Rect::new(12.0, y, SIDE - 24.0, 32.0);
-                    let (icon, name) = page.label();
-                    let line = ui.line(name, row, Some(icon), name, *page == self.page);
+            y += 4.0;
+            let mut apps = false;
+            for category in pages::categories() {
+                if category.is_app && !apps {
+                    apps = true;
+                    y += 10.0;
+                    let label = Rect::new(24.0, y, SIDE - 40.0, 20.0);
+                    ui.text(label, Align::Left, ui.dim(SMALL), t("Apps", "Aplikace"));
+                    y += 24.0;
+                }
+                let open = category.pages.contains(&self.page);
+                let row = Rect::new(12.0, y, SIDE - 24.0, 36.0);
+                let name = (category.name, category.is_app);
+                let line = ui.line(name, row, Some(category.icon), category.name, false);
+                if line.left() && !open {
+                    wanted = category.pages.first().copied();
+                }
+                y += 38.0;
+                // The one in use unfolds and shows what is in it.
+                if !open || category.pages.len() < 2 {
+                    if open {
+                        let mark = Rect::new(row.x, row.y + 9.0, 3.0, row.h - 18.0);
+                        ui.fill(mark, 1.5, ui.theme.accent);
+                        in_use = Some((row.y - top, y - top));
+                    }
+                    continue;
+                }
+                let from = y;
+                for page in &category.pages {
+                    let row = Rect::new(38.0, y, SIDE - 50.0, 31.0);
+                    let name = page.label().1;
+                    let line = ui.line((name, "page"), row, None, name, *page == self.page);
                     if line.left() {
                         wanted = Some(*page);
                     }
-                    y += 33.0;
+                    y += 32.0;
                 }
+                let line = Rect::new(29.0, from + 2.0, 1.0, y - from - 5.0);
+                ui.fill(line, 0.0, ui.theme.border);
+                y += 6.0;
+                in_use = Some((row.y - top, y - top));
             }
         } else {
             let found = pages::search(&self.texts.find);
@@ -532,6 +583,12 @@ impl Settings {
                 let text = t("Nothing found", "Nic nenalezeno");
                 ui.text(row, Align::Left, ui.dim(SMALL), text);
             }
+        }
+        // Once after opening a page or resizing, so that one can still scroll away.
+        if let Some((from, to)) = in_use.filter(|_| self.side_shows != Some((self.page, area.h))) {
+            ui.scroll_to("side", area.h, from, to);
+            ui.memory.moving = true;
+            self.side_shows = Some((self.page, area.h));
         }
         ui.end_scroll(y + 6.0);
         if let Some(page) = wanted {
@@ -577,11 +634,13 @@ impl Settings {
     }
 
     fn key(&mut self, event: &KeyEvent) {
-        let (key, text) = key(event, self.control);
-        if key.is_some() || !text.is_empty() {
+        let (key, text) = key(event, self.modifiers.ctrl);
+        let shortcut = shortcut(event, &self.modifiers);
+        if key.is_some() || !text.is_empty() || shortcut.is_some() {
             self.run(Input {
                 key,
                 text,
+                shortcut,
                 ..Default::default()
             });
         }
@@ -742,7 +801,7 @@ impl KeyboardHandler for Settings {
         _: RawModifiers,
         _: u32,
     ) {
-        self.control = modifiers.ctrl;
+        self.modifiers = modifiers;
     }
 }
 

@@ -5,10 +5,13 @@
 use std::{
     collections::HashMap,
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::LazyLock,
     thread,
 };
 
+use rustix::event::{PollFd, PollFlags};
 use zbus::{
     MatchRule,
     blocking::{Connection, MessageIterator},
@@ -120,7 +123,7 @@ impl System {
             });
             if let Ok(bus) = Connection::system() {
                 system.send(Event::ChargeLimit(read_limit(&bus)));
-                system.send(Event::Battery(read_battery(&bus), cells(SUPPLIES)));
+                system.send(Event::Battery(read_battery(&bus), own_cells()));
             }
             result.map_err(|err| match err {
                 zbus::Error::MethodError(name, text, _) => text.unwrap_or(name.to_string()),
@@ -148,7 +151,7 @@ pub(super) fn watch(system: System) {
             return;
         };
         let send = || {
-            system.send(Event::Battery(read_battery(&bus), cells(SUPPLIES)));
+            system.send(Event::Battery(read_battery(&bus), own_cells()));
             system.send(Event::ChargeLimit(read_limit(&bus)));
             system.send(Event::Profiles(read_profiles(&bus)));
         };
@@ -210,6 +213,9 @@ fn limited_batteries(bus: &Connection) -> Vec<(String, HashMap<String, OwnedValu
 
 /// `None` if the computer has no such limit.
 fn read_limit(bus: &Connection) -> Option<ChargeLimit> {
+    if !is_laptop() {
+        return None;
+    }
     let batteries = limited_batteries(bus);
     let (_, first) = batteries.first()?;
     Some(ChargeLimit {
@@ -238,6 +244,9 @@ fn number(properties: &HashMap<String, OwnedValue>, name: &str) -> f64 {
 }
 
 fn read_battery(bus: &Connection) -> Option<Battery> {
+    if !is_laptop() {
+        return None;
+    }
     let all = properties(bus, UPOWER, BATTERY, DEVICE)?;
     if !yes(&all, "IsPresent") {
         return None;
@@ -257,6 +266,45 @@ fn read_battery(bus: &Connection) -> Option<Battery> {
         seconds: seconds as i64,
         watts: number(&all, "EnergyRate"),
     })
+}
+
+/// Whether this computer can run on a battery. A desktop shows nothing about
+/// batteries, not even with a wireless mouse or an emergency power supply.
+pub fn is_laptop() -> bool {
+    static LAPTOP: LazyLock<bool> = LazyLock::new(|| {
+        // To see what others see: DESKTOP_TEST_COMPUTER=desktop
+        if let Ok(kind) = std::env::var("DESKTOP_TEST_COMPUTER") {
+            return kind != "desktop";
+        }
+        let chassis = fs::read_to_string("/sys/class/dmi/id/chassis_type").unwrap_or_default();
+        is_portable(&chassis) || has_battery(SUPPLIES)
+    });
+    *LAPTOP
+}
+
+/// The number that the maker of the computer wrote into it. A laptop stays one
+/// while its battery is out.
+fn is_portable(chassis: &str) -> bool {
+    // Portable, laptop, notebook, handheld, sub notebook, tablet, convertible,
+    // detachable.
+    ["8", "9", "10", "11", "14", "30", "31", "32"].contains(&chassis.trim())
+}
+
+fn has_battery(folder: impl AsRef<Path>) -> bool {
+    let Ok(mut supplies) = fs::read_dir(folder).map(|supplies| supplies.flatten()) else {
+        return false;
+    };
+    supplies.any(|supply| {
+        let read = |name: &str| fs::read_to_string(supply.path().join(name)).unwrap_or_default();
+        read("type").trim() == "Battery" && read("scope").trim() != "Device"
+    })
+}
+
+fn own_cells() -> Vec<Cell> {
+    match is_laptop() {
+        true => cells(SUPPLIES),
+        false => Vec::new(),
+    }
 }
 
 /// Reads all batteries of the computer, but not those of a mouse or such.
@@ -358,21 +406,28 @@ pub fn brightness() -> Option<f32> {
     Some(now.trim().parse::<f32>().ok()? / max)
 }
 
-/// Asks the login manager, which allows it to whoever sits at the computer.
 pub fn set_brightness(value: f32) {
-    let Some((screen, max)) = backlight() else {
+    if let Some((screen, max)) = backlight() {
+        // Never completely dark.
+        let value = (value.clamp(0.02, 1.0) * max).round() as u32;
+        set_light("backlight", &screen, value);
+    }
+}
+
+/// Asks the login manager, which allows it to whoever sits at the computer.
+fn set_light(kind: &str, device: &Path, value: u32) {
+    // A test must not change the real screen.
+    if std::env::var_os("DESKTOP_TEST").is_some() {
         return;
-    };
-    // Never completely dark.
-    let value = (value.clamp(0.02, 1.0) * max).round() as u32;
-    let name = screen.file_name().unwrap_or_default().to_string_lossy();
+    }
+    let name = device.file_name().unwrap_or_default().to_string_lossy();
     let result = Connection::system().and_then(|bus| {
         bus.call_method(
             Some("org.freedesktop.login1"),
             "/org/freedesktop/login1/session/auto",
             Some("org.freedesktop.login1.Session"),
             "SetBrightness",
-            &("backlight", name.as_ref(), value),
+            &(kind, name.as_ref(), value),
         )
     });
     if let Err(err) = result {
@@ -380,9 +435,86 @@ pub fn set_brightness(value: f32) {
     }
 }
 
+/// The light of the keyboard: its folder, and the brightest step.
+fn keyboard_light() -> Option<(PathBuf, u32)> {
+    let lights = fs::read_dir("/sys/class/leds").ok()?.flatten();
+    let mut lights = lights.map(|light| light.path());
+    let light = lights.find(|path| path.to_string_lossy().ends_with("kbd_backlight"))?;
+    let max = fs::read_to_string(light.join("max_brightness")).ok()?;
+    Some((light, max.trim().parse().ok().filter(|max| *max > 0)?))
+}
+
+fn read_keyboard_light(light: &Path) -> Option<u32> {
+    let now = fs::read_to_string(light.join("brightness")).ok()?;
+    now.trim().parse().ok()
+}
+
+/// One step brighter or darker, for keyboards that leave this to the desktop.
+/// Returns how bright it is then, from 0.0 to 1.0.
+pub fn change_keyboard_light(brighter: bool) -> Option<f32> {
+    let (light, max) = keyboard_light()?;
+    let now = read_keyboard_light(&light)?;
+    // Some have three steps, others have hundreds.
+    let step = (max / 10).max(1);
+    let new = match brighter {
+        true => (now + step).min(max),
+        false => now.saturating_sub(step),
+    };
+    set_light("leds", &light, new);
+    Some(new as f32 / max as f32)
+}
+
+/// Many laptops change this light themselves, and only tell about it.
+pub(super) fn watch_keyboard_light(system: System) {
+    let Some((light, max)) = keyboard_light() else {
+        return;
+    };
+    let Ok(mut news) = fs::File::open(light.join("brightness_hw_changed")) else {
+        return;
+    };
+    thread::spawn(move || {
+        let mut text = [0; 16];
+        loop {
+            // Reading it once makes it wait for the next change.
+            let _ = news.seek(SeekFrom::Start(0));
+            let _ = news.read(&mut text);
+            let mut waiting = [PollFd::new(&news, PollFlags::PRI | PollFlags::ERR)];
+            match rustix::event::poll(&mut waiting, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return,
+                Ok(_) => {}
+            }
+            if let Some(now) = read_keyboard_light(&light) {
+                system.send(Event::KeyboardLight(now as f32 / max as f32));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn laptops() {
+        for (chassis, portable) in [("10\n", true), ("31", true), ("3", false), ("", false)] {
+            assert_eq!(is_portable(chassis), portable, "{chassis}");
+        }
+        let folder = std::env::temp_dir().join(format!("laptop-test-{}", std::process::id()));
+        let add = |name: &str, kind: &str, scope: &str| {
+            fs::create_dir_all(folder.join(name)).unwrap();
+            fs::write(folder.join(name).join("type"), kind).unwrap();
+            fs::write(folder.join(name).join("scope"), scope).unwrap();
+        };
+        add("AC", "Mains\n", "");
+        // A wireless mouse, and an emergency power supply.
+        add("hidpp_battery_0", "Battery\n", "Device\n");
+        add("ups", "UPS\n", "");
+        assert!(!has_battery(&folder));
+        add("BAT0", "Battery\n", "");
+        assert!(has_battery(&folder));
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn batteries() {

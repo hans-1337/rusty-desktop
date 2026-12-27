@@ -189,6 +189,30 @@ impl Canvas {
         }
     }
 
+    /// A line from point to point.
+    pub fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        if let Some(path) = polygon(points, false) {
+            let stroke = Stroke {
+                width,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Default::default()
+            };
+            let transform = self.transform();
+            self.image
+                .stroke_path(&path, &paint(color), &stroke, transform, None);
+        }
+    }
+
+    /// Fills everything between these points.
+    pub fn shape(&mut self, points: &[(f32, f32)], color: Color) {
+        if let Some(path) = polygon(points, true) {
+            let transform = self.transform();
+            self.image
+                .fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+        }
+    }
+
     /// Draws a picture as large as `area`.
     pub fn photo(&mut self, area: Rect, picture: PixmapRef) {
         if !self.is_visible(area) {
@@ -205,6 +229,21 @@ impl Canvas {
         };
         self.image
             .draw_pixmap(0, 0, picture, &paint, transform, None);
+    }
+
+    /// Copies `area` from the same place of a picture that is as large as this.
+    pub fn uncover(&mut self, area: Rect, picture: &Pixmap) {
+        let area = area.overlap(&self.area());
+        let (left, top) = self.place(area.x, area.y);
+        let (right, bottom) = self.place(area.right(), area.bottom());
+        let row = self.image.width() as usize;
+        if right <= left || picture.width() != self.image.width() {
+            return;
+        }
+        for y in top.max(0) as usize..(bottom as u32).min(picture.height()) as usize {
+            let part = y * row + left as usize..y * row + right as usize;
+            self.image.pixels_mut()[part.clone()].copy_from_slice(&picture.pixels()[part]);
+        }
     }
 
     /// Draws a picture that has the right size for this screen already.
@@ -258,6 +297,19 @@ fn paint([red, green, blue, opacity]: Color) -> Paint<'static> {
     let mut paint = Paint::default();
     paint.set_color_rgba8(red, green, blue, opacity);
     paint
+}
+
+fn polygon(points: &[(f32, f32)], close: bool) -> Option<tiny_skia::Path> {
+    let (first, rest) = points.split_first()?;
+    let mut path = PathBuilder::new();
+    path.move_to(first.0, first.1);
+    for (x, y) in rest {
+        path.line_to(*x, *y);
+    }
+    if close {
+        path.close();
+    }
+    path.finish()
 }
 
 /// Copies as much of a picture as fits into another one. `from` and `to` are the

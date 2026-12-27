@@ -40,6 +40,10 @@ pub enum Popup {
     File(PathBuf),
     /// Asks for the new name of a file on the desktop.
     Rename(PathBuf),
+    /// Asks whether to delete the selected files for good.
+    Delete,
+    /// The menu of a widget, by its position in the settings.
+    Widget(usize),
     /// Next to the Start menu: sleep, restart and so on.
     ShutDown,
 }
@@ -47,7 +51,10 @@ pub enum Popup {
 impl Popup {
     /// It has nothing to do with the bar.
     pub fn is_on_desktop(&self) -> bool {
-        matches!(self, Popup::Desktop | Popup::File(_) | Popup::Rename(_))
+        matches!(
+            self,
+            Popup::Desktop | Popup::File(_) | Popup::Rename(_) | Popup::Delete | Popup::Widget(_)
+        )
     }
 }
 
@@ -70,6 +77,8 @@ impl Taskbar {
             Popup::Start => self.start_width(),
             Popup::Tray(_) | Popup::App(_) | Popup::Bar | Popup::Desktop => 260.0,
             Popup::File(_) | Popup::Rename(_) => 240.0,
+            Popup::Widget(_) => 220.0,
+            Popup::Delete => 300.0,
             Popup::ShutDown => 180.0,
             Popup::Keyboard => 280.0,
             Popup::Calendar => 300.0,
@@ -101,6 +110,8 @@ impl Taskbar {
             Popup::Desktop => self.draw_desktop_menu(ui, panel),
             Popup::File(path) => self.draw_file_menu(ui, panel, path),
             Popup::Rename(path) => self.draw_rename(ui, panel, path),
+            Popup::Delete => self.draw_delete(ui, panel),
+            Popup::Widget(index) => self.draw_widget_menu(ui, panel, *index),
             Popup::ShutDown => self.draw_shut_down(ui, panel),
             Popup::Keyboard => self.draw_keyboard(ui, panel),
             Popup::Sound(_) | Popup::Network | Popup::Bluetooth | Popup::Power => {
@@ -181,13 +192,6 @@ impl Taskbar {
 
     fn draw_calendar(&mut self, ui: &mut Ui, panel: Rect) -> f32 {
         let now = Local::now();
-        let today = now.date_naive();
-        let month = match self.months >= 0 {
-            true => today.checked_add_months(Months::new(self.months as u32)),
-            false => today.checked_sub_months(Months::new(self.months.unsigned_abs())),
-        };
-        let month = month.and_then(|day| day.with_day(1)).unwrap_or(today);
-
         let inner = Rect::new(panel.x + PAD, panel.y + 12.0, panel.w - 2.0 * PAD, 30.0);
         let time = now.format(self.config.clock.time_format()).to_string();
         ui.text(inner, Align::Left, ui.bold(22.0), &time);
@@ -196,20 +200,40 @@ impl Taskbar {
         let mut y = inner.bottom() + 10.0;
         ui.fill(Rect::new(panel.x, y, panel.w, 1.0), 0.0, ui.theme.border);
         y += 8.0;
+        let mut months = self.months;
+        let end = self.draw_month(ui, inner, y, 34.0, &mut months);
+        self.months = months;
+        end + 10.0
+    }
 
+    /// Also for the widget. `months` counts from the current one.
+    pub fn draw_month(
+        &self,
+        ui: &mut Ui,
+        inner: Rect,
+        mut y: f32,
+        height: f32,
+        months: &mut i32,
+    ) -> f32 {
+        let today = Local::now().date_naive();
+        let month = match *months >= 0 {
+            true => today.checked_add_months(Months::new(*months as u32)),
+            false => today.checked_sub_months(Months::new(months.unsigned_abs())),
+        };
+        let month = month.and_then(|day| day.with_day(1)).unwrap_or(today);
         let title = format!("{} {}", lang::month(month.month()), month.year());
         let label = Rect::new(inner.x, y, inner.w, 28.0);
         ui.text(label, Align::Left, ui.bold(TEXT), &title);
         let button = |index: f32| Rect::new(inner.right() - index * 30.0, y, 28.0, 28.0);
         if ui.icon_button("earlier", button(2.0), "up") {
-            self.months -= 1;
+            *months -= 1;
         }
         if ui.icon_button("later", button(1.0), "down") {
-            self.months += 1;
+            *months += 1;
         }
         let steps = ui.scrolled_steps();
         if steps != 0 {
-            self.months += steps;
+            *months += steps;
             ui.memory.again = true;
         }
         y += 34.0;
@@ -227,12 +251,13 @@ impl Taskbar {
             };
             let column = (index % 7) as f32;
             let row = (index / 7) as f32;
-            let area = Rect::new(inner.x + column * size, y + row * 34.0, size, 34.0);
+            let area = Rect::new(inner.x + column * size, y + row * height, size, height);
             let mut style = ui.style(TEXT);
             if day == today {
                 let (x, y) = area.middle();
-                let circle = Rect::new(x - 15.0, y - 15.0, 30.0, 30.0);
-                ui.fill(circle, 15.0, ui.theme.accent);
+                let half = height / 2.0 - 2.0;
+                let circle = Rect::new(x - half, y - half, 2.0 * half, 2.0 * half);
+                ui.fill(circle, half, ui.theme.accent);
                 style.color = ui.theme.on_accent;
             } else if day.month() != month.month() {
                 style = ui.dim(TEXT);
@@ -240,7 +265,7 @@ impl Taskbar {
             }
             ui.text(area, Align::Center, style, &day.day().to_string());
         }
-        y + 6.0 * 34.0 + 10.0
+        y + 6.0 * height
     }
 
     fn draw_keyboard(&mut self, ui: &mut Ui, panel: Rect) -> f32 {

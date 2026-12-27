@@ -4,6 +4,7 @@ A light desktop for Linux, written in Rust. It behaves like Windows 10 and 11: a
 menu, windows that snap to halves and corners. It doesn't need KDE or GNOME, and every part can be
 replaced by another program.
 
+![A live wallpaper, widgets and rexplorer](docs/apps.png)
 ![Dark mode with the Start menu](docs/dark.png)
 ![Light mode with the taskbar on the left side](docs/light-left.png)
 
@@ -18,8 +19,14 @@ replaced by another program.
 - **Start menu** with search, pinned apps, a grid or a list. Right-click an app to pin it to the
   taskbar or to put it on the desktop. The logo on the Start button can be that of your Linux, the
   squares, or any picture.
-- **Files and folders on the desktop**. Drag them around or into a folder, and right-click to open,
-  rename or delete them. What is deleted goes to the trash.
+- **Files and folders on the desktop**. Drag them around or into a folder, copy, paste, rename and
+  delete them with the usual keys. What is deleted goes to the trash.
+- **Widgets** on the desktop: clock, calendar, processor with memory and disk, battery. And **live
+  wallpapers** that move, drawn by the desktop itself, or your own video (with `ffmpeg`).
+- **Pop-ups** when the volume, brightness, keyboard light or microphone changes, with sounds that you can
+  choose, also your own
+- **Screenshots** like on Windows: a part, a window or the whole screen, with a delay, to the clipboard or
+  to a file
 - **Right-click menu** of the desktop, where you choose what is in it: also your own commands
 - **Windows** with Windows 11 style title bars. Win + arrow keys snap them to halves and corners.
 - **Status icons**: volume and microphone, Wi-Fi, Bluetooth, keyboard layout, battery and performance,
@@ -27,10 +34,28 @@ replaced by another program.
 - **Lock and sleep** after some time, with other times on battery. The lock screen is
   [Rusty Lock](https://github.com/hans-1337/rusty-lock), which can also be your login screen.
 - **Touchscreen**: tap, scroll and drag with a finger. A long press is a right-click.
+- **Laptop or not**: battery, touchpad and similar things only show up where they exist
 - **Notifications** with buttons, a list, do not disturb, and rules for each app
 - **Settings** for all of that and for wallpaper, colors, displays, mouse and touchpad, sound, battery
   health and charge limit, language, time and users
+- **Its own apps**, each with its own page in Settings as soon as it is installed. They work on other
+  desktops as well.
 - English and Czech
+
+## The apps
+
+| App | What it is |
+| --- | --- |
+| [rex](https://github.com/hans-1337/rex) | Terminal with tabs and splits |
+| [rexplorer](https://github.com/hans-1337/rexplorer) | File explorer that also works without a mouse |
+| [rzip](https://github.com/hans-1337/rzip) | Packs and unpacks archives |
+| [rcode](https://github.com/hans-1337/rcode) | Code editor for all languages, without AI and telemetry |
+| [Allpack](https://github.com/hans-1337/allpack) | One package manager for every Linux |
+| [Rusty Lock](https://github.com/hans-1337/rusty-lock) | Lock screen and login screen |
+
+None of them is needed, and other programs can have such a page too: it is one file,
+[like this one](https://github.com/hans-1337/rzip/blob/main/share/rusty-desktop/apps/rzip.toml), in
+`share/rusty-desktop/apps`.
 
 ## Install
 
@@ -76,14 +101,15 @@ and any other command works as well.
 | Start menu             | Fuzzel, Wofi, Rofi, Tofi, nwg-drawer            |
 | Notifications          | Mako, Dunst, SwayNotificationCenter, Fnott      |
 | Wallpaper              | swaybg, hyprpaper, wpaperd, awww                |
-| Terminal               | kitty, foot, Alacritty, Ghostty, WezTerm        |
-| File manager           | Dolphin, Nautilus, Thunar, Nemo, PCManFM        |
+| Terminal               | rex, kitty, foot, Alacritty, Ghostty, WezTerm        |
+| File manager           | rexplorer, Dolphin, Nautilus, Thunar, Nemo, PCManFM        |
 | Lock screen            | Rusty Lock, swaylock, hyprlock, gtklock, waylock |
 | Screenshots            | grim + slurp, Flameshot                         |
 | Administrator password | polkit-gnome, hyprpolkitagent, lxqt-policykit   |
 
 If a program crashes, it is started again. If it doesn't work at all, the built-in part comes back.
-There is no built-in screenshot tool or file manager yet, so these need one of the programs above. Without a file manager, folders open in the terminal.
+The terminal and the file manager are programs of their own. Without a file manager, folders open in the
+terminal.
 
 The same in `~/.config/desktop/settings.toml`, where changes apply right away:
 
@@ -135,8 +161,11 @@ To suggest one more program in Settings, add a line to [`modules.rs`](desktop/sr
 | Win + Esc               | Lock the screen                              |
 | Win + Space             | Next keyboard layout                         |
 | Alt + Tab               | Switch windows                               |
-| Print                   | Screenshot                                   |
-| Enter, F2, Delete       | Open, rename or delete the file that was clicked on the desktop |
+| Print, Win + Shift + S  | Screenshot of a part                         |
+| Alt + Print             | Screenshot of the window                     |
+| Win + Print             | Screenshot of the whole screen               |
+| Enter, F2, Delete       | Open, rename or delete what is selected on the desktop |
+| Ctrl + C, X, V, A, Z    | Copy, cut, paste, select everything, undo, also there |
 
 They are in [`data/keybindings.ron`](data/keybindings.ron) and
 [`data/system_actions.ron`](data/system_actions.ron).

@@ -9,6 +9,8 @@
     MuteMic: "taskbar mute-mic",
     BrightnessUp: "taskbar brightness-up",
     BrightnessDown: "taskbar brightness-down",
+    KeyboardBrightnessUp: "taskbar keyboard-light-up",
+    KeyboardBrightnessDown: "taskbar keyboard-light-down",
     // The programs for these can be chosen in Settings, on the page "Modules".
     Terminal: "taskbar terminal",
     HomeFolder: "taskbar files",

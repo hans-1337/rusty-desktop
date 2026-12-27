@@ -5,6 +5,8 @@
 //!
 //! Every function draws from `y` down and returns where it ended.
 
+use std::hash::Hash;
+
 use crate::{
     canvas::Rect,
     lang::{self, t},
@@ -94,28 +96,79 @@ pub fn sound(
             side.muted = false;
             system.set_muted(which, false);
         }
+        if status.feedback.on_taskbar && which == Which::Speaker {
+            let feedback = &status.feedback;
+            system
+                .sounds
+                .play(&feedback.volume.sound, feedback.loudness);
+        }
     }
     let percent = format!("{}", (side.volume * 100.0).round());
     ui.text(place.row(y, 32.0), Align::Right, ui.style(TEXT), &percent);
     y += 38.0;
 
-    if side.devices.len() > 1 {
-        for index in 0..side.devices.len() {
-            let row = place.row(y, 32.0);
-            let device = side.devices[index].clone();
-            let chosen = index == side.chosen;
-            if (ui.line((which, index), row, None, &device.name, chosen)).left() {
-                side.chosen = index;
-                system.use_device(which, &device);
-            }
-            y += 34.0;
-        }
-    } else {
-        let name = &side.devices[0].name;
-        ui.text(place.row(y, 18.0), Align::Left, ui.dim(SMALL), name);
-        y += 22.0;
+    let names: Vec<&str> = (side.devices.iter())
+        .map(|device| device.name.as_str())
+        .collect();
+    let mut chosen = side.chosen;
+    let area = place.row(y, 32.0);
+    let icon = match which {
+        Which::Speaker => "headphones",
+        Which::Microphone => "microphone",
+    };
+    let (bottom, changed) = dropdown(ui, (which, "device"), area, icon, &names, &mut chosen);
+    if changed {
+        system.use_device(which, &side.devices[chosen]);
+        side.chosen = chosen;
     }
-    y
+    bottom + 6.0
+}
+
+/// Shows what is chosen, and all others after a click. Returns where it ends,
+/// and whether something else was chosen.
+fn dropdown(
+    ui: &mut Ui,
+    name: impl Hash + Copy,
+    area: Rect,
+    icon: &'static str,
+    labels: &[&str],
+    chosen: &mut usize,
+) -> (f32, bool) {
+    let open = ui.flag(name);
+    let response = ui.touch(name, area);
+    ui.fill(area, ui.radius(), ui.theme.control);
+    ui.highlight(area, ui.radius(), response);
+    let arrow = (area.right() - 16.0, area.middle().1);
+    let arrow_icon = if open { "up" } else { "down" };
+    ui.icon(arrow_icon, arrow, 12.0, ui.theme.text_dim);
+    if response.left() {
+        ui.set_flag(name, !open);
+    }
+    ui.icon(icon, (area.x + 18.0, area.middle().1), 16.0, ui.theme.text);
+    let label = Rect::new(area.x + 34.0, area.y, area.w - 62.0, area.h);
+    let current = labels.get(*chosen).copied().unwrap_or_default();
+    ui.text(label, Align::Left, ui.style(TEXT), current);
+    if !open {
+        return (area.bottom(), false);
+    }
+    let old = *chosen;
+    let mut y = area.bottom() + 4.0;
+    let height = labels.len() as f32 * 32.0 + 6.0;
+    let list = Rect::new(area.x, y, area.w, height);
+    ui.fill(list, ui.radius(), ui.theme.control);
+    y += 3.0;
+    for (index, label) in labels.iter().enumerate() {
+        let row = Rect::new(area.x + 3.0, y, area.w - 6.0, 32.0);
+        if ui
+            .line((name, index), row, None, label, index == old)
+            .left()
+        {
+            *chosen = index;
+            ui.set_flag(name, false);
+        }
+        y += 32.0;
+    }
+    (y + 3.0, *chosen != old)
 }
 
 /// What the user does with the list of networks.
@@ -497,6 +550,15 @@ pub fn battery_text(battery: &Battery) -> String {
     }
 }
 
+pub fn battery_level_color(level: f32, charging: bool) -> Color {
+    match level {
+        _ if charging => GOOD,
+        0.0..0.15 => BAD,
+        0.15..0.30 => MEDIUM,
+        _ => GOOD,
+    }
+}
+
 /// One battery: how full it is, and how much it has aged.
 fn battery_cell(ui: &mut Ui, place: Place, mut y: f32, name: &str, cell: &Cell) -> f32 {
     ui.text(place.row(y, 20.0), Align::Left, ui.bold(TEXT), name);
@@ -509,11 +571,7 @@ fn battery_cell(ui: &mut Ui, place: Place, mut y: f32, name: &str, cell: &Cell) 
     };
     ui.text(place.row(y, 20.0), Align::Right, ui.style(TEXT), &state);
     y += 24.0;
-    let color = match cell.level {
-        _ if cell.charging => GOOD,
-        0.0..0.15 => BAD,
-        _ => ui.theme.accent,
-    };
+    let color = battery_level_color(cell.level, cell.charging);
     ui.meter(place.row(y, 5.0), cell.level, color);
     y += 11.0;
     let mut details = Vec::new();

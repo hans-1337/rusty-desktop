@@ -9,6 +9,7 @@ use desktop::{
     config::{Waits, config_home, write},
     lang::{is_czech, t},
     modules::{Module, RUSTY_LOCK, in_terminal, installed},
+    system::power::is_laptop,
     ui::{Kind, Ui},
 };
 use toml::{Table, Value};
@@ -105,7 +106,10 @@ impl Settings {
             return rows.text(ui, text);
         };
         let text = t("Lock before sleep", "Zamknout před spánkem");
-        let help = t("Also when you close the lid", "I když zavřete víko");
+        let help = match is_laptop() {
+            true => t("Also when you close the lid", "I když zavřete víko"),
+            false => "",
+        };
         rows.switch(ui, text, help, &mut idle.lock_before_sleep);
         let ours = command == RUSTY_LOCK;
         let text = t("Try it out", "Vyzkoušet");
@@ -198,6 +202,9 @@ impl Settings {
                 true,
             ),
         ] {
+            if name == "battery" && !is_laptop() {
+                continue;
+            }
             let mut on = file.is_on(section, name, usual);
             if rows.switch(ui, label, "", &mut on) {
                 file.set(section, name, on);

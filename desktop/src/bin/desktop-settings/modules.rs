@@ -115,7 +115,7 @@ impl Settings {
                     _ => String::new(),
                 };
                 self.own_command = Some(module);
-                let field = ("field", t("Command", "Příkaz"));
+                let field = ("field", t("Command", "Příkaz"), "");
                 ui.memory.focus = Some(desktop::ui::id(field));
             }
             ui.memory.again = true;

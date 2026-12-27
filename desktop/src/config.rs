@@ -19,13 +19,168 @@ pub struct Config {
     pub start: Start,
     pub desktop_icons: DesktopIcons,
     pub desktop_menu: DesktopMenu,
+    pub widgets: Widgets,
+    pub feedback: Feedback,
     pub clock: Clock,
     pub keyboard: Keyboard,
     pub mouse: Mouse,
     pub touchpad: Touchpad,
     pub notifications: Notifications,
+    pub screenshot: Screenshot,
     pub idle: Idle,
     pub modules: Modules,
+}
+
+/// Pictures of the screen. They always go to the clipboard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screenshot {
+    /// Also into a file.
+    pub save: bool,
+    /// Where to. Empty means "Screenshots" in the folder for pictures.
+    pub folder: String,
+    /// The mouse pointer is on it, too.
+    pub pointer: bool,
+}
+
+impl Screenshot {
+    pub fn folder(&self) -> PathBuf {
+        match self.folder.as_str() {
+            "" => crate::files::pictures_folder().join("Screenshots"),
+            folder => PathBuf::from(folder),
+        }
+    }
+}
+
+impl Default for Screenshot {
+    fn default() -> Self {
+        Screenshot {
+            save: true,
+            folder: String::new(),
+            pointer: false,
+        }
+    }
+}
+
+/// What is shown and played when the volume, the brightness and such change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Feedback {
+    pub place: OsdPlace,
+    /// How long the pop-up stays.
+    pub seconds: f32,
+    /// How loud the sounds are, from 0.0 to 1.0.
+    pub loudness: f32,
+    /// Also play the sound for sliders and the mouse wheel on the taskbar.
+    pub on_taskbar: bool,
+    pub volume: Cue,
+    pub mute: Cue,
+    pub microphone: Cue,
+    pub brightness: Cue,
+    pub keyboard_light: Cue,
+}
+
+/// For one kind of change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cue {
+    pub popup: bool,
+    /// "off", a name from `sounds.rs`, or the path of a sound file.
+    pub sound: String,
+}
+
+impl Cue {
+    fn new(sound: &str) -> Self {
+        Cue {
+            popup: true,
+            sound: sound.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OsdPlace {
+    Top,
+    Center,
+    #[default]
+    Bottom,
+}
+
+impl Default for Feedback {
+    fn default() -> Self {
+        Feedback {
+            place: OsdPlace::Bottom,
+            seconds: 1.5,
+            loudness: 0.7,
+            on_taskbar: true,
+            volume: Cue::new("drop"),
+            mute: Cue::new("low"),
+            microphone: Cue::new("off"),
+            brightness: Cue::new("off"),
+            keyboard_light: Cue::new("off"),
+        }
+    }
+}
+
+/// Small things on the wallpaper, such as a clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Widgets {
+    pub on: bool,
+    /// Of their background, from 0.0 (see-through) to 1.0.
+    pub opacity: f32,
+    /// They can't be moved with the mouse.
+    pub locked: bool,
+    pub items: Vec<Widget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Widget {
+    pub kind: WidgetKind,
+    /// Its upper left corner, in pixels from that of the screen.
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default = "one")]
+    pub size: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WidgetKind {
+    Clock,
+    /// With hands.
+    AnalogClock,
+    Calendar,
+    /// How busy the computer is.
+    Hardware,
+    Battery,
+}
+
+impl WidgetKind {
+    pub const ALL: [WidgetKind; 5] = [
+        WidgetKind::Clock,
+        WidgetKind::AnalogClock,
+        WidgetKind::Calendar,
+        WidgetKind::Hardware,
+        WidgetKind::Battery,
+    ];
+}
+
+impl Default for Widgets {
+    fn default() -> Self {
+        Widgets {
+            on: true,
+            opacity: 0.75,
+            locked: false,
+            items: Vec::new(),
+        }
+    }
 }
 
 /// What happens when nobody uses the computer.
@@ -127,9 +282,14 @@ pub struct Look {
     pub dark: bool,
     /// Like "#4cc2ff".
     pub accent: String,
-    /// A picture's path, a color like "#203040", or empty for a color gradient.
+    /// The path of a picture or a video, a color like "#203040", a moving one like
+    /// "live:aurora" (see `live.rs`), or empty for a color gradient.
     pub wallpaper: String,
     pub wallpaper_fit: Fit,
+    /// How many pictures a moving wallpaper shows in a second.
+    pub live_fps: u32,
+    /// It stands still while the computer runs on battery.
+    pub live_pause_on_battery: bool,
     pub font: String,
     pub icon_theme: String,
     /// How round corners are, in pixels.
@@ -441,11 +601,14 @@ pub enum MenuItem {
 pub enum Action {
     NewFolder,
     NewFile,
+    /// Files that were copied before.
+    Paste,
     SortIcons,
     Terminal,
     Files,
     Screenshot,
     Wallpaper,
+    Widgets,
     Displays,
     Taskbar,
     Settings,
@@ -458,14 +621,16 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 16] = [
         Action::NewFolder,
         Action::NewFile,
+        Action::Paste,
         Action::SortIcons,
         Action::Terminal,
         Action::Files,
         Action::Screenshot,
         Action::Wallpaper,
+        Action::Widgets,
         Action::Displays,
         Action::Taskbar,
         Action::Settings,
@@ -476,11 +641,26 @@ impl Action {
     ];
 }
 
+impl DesktopMenu {
+    /// Whoever never changed the menu also gets what is new in it.
+    fn update(&mut self) {
+        let mut old = DesktopMenu::default().items;
+        old.retain(|item| {
+            let new = [Action::Paste, Action::Widgets].map(MenuItem::Action);
+            !new.contains(item)
+        });
+        if self.items == old {
+            self.items = DesktopMenu::default().items;
+        }
+    }
+}
+
 impl Default for DesktopMenu {
     fn default() -> Self {
         let items = [
             Action::NewFolder,
             Action::NewFile,
+            Action::Paste,
             Action::SortIcons,
             Action::Line,
             Action::Terminal,
@@ -488,6 +668,7 @@ impl Default for DesktopMenu {
             Action::Line,
             Action::Displays,
             Action::Wallpaper,
+            Action::Widgets,
             Action::Taskbar,
             Action::Line,
             Action::Settings,
@@ -658,6 +839,8 @@ impl Default for Look {
             accent: "#4cc2ff".into(),
             wallpaper: String::new(),
             wallpaper_fit: Fit::Fill,
+            live_fps: 30,
+            live_pause_on_battery: true,
             font: "Noto Sans".into(),
             icon_theme: "breeze-dark".into(),
             corners: 8.0,
@@ -692,7 +875,9 @@ impl Default for Taskbar {
             start_logo: "distribution".into(),
             start_logo_color: LogoColor::Plain,
             // Those that aren't installed don't show up.
-            pinned: ["kitty", "foot", "firefox"].map(String::from).to_vec(),
+            pinned: ["rexplorer", "rex", "kitty", "foot", "firefox"]
+                .map(String::from)
+                .to_vec(),
             align: None,
             start_button: None,
             items: None,
@@ -713,6 +898,10 @@ impl Default for Start {
             user: true,
             power: true,
             pinned: [
+                "rexplorer",
+                "rex",
+                "rcode",
+                "rzip",
                 "kitty",
                 "foot",
                 "firefox",
@@ -785,7 +974,21 @@ impl Config {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        parse(&text).map(Some).map_err(io::Error::other)
+        let mut config = parse(&text).map_err(io::Error::other)?;
+        config.fit_computer();
+        Ok(Some(config))
+    }
+
+    /// A computer without a battery doesn't need to show one.
+    fn fit_computer(&mut self) {
+        if crate::system::power::is_laptop() {
+            return;
+        }
+        let bar = &mut self.taskbar;
+        for items in [&mut bar.left, &mut bar.middle, &mut bar.right] {
+            items.retain(|item| *item != Item::Battery);
+        }
+        (self.widgets.items).retain(|widget| widget.kind != WidgetKind::Battery);
     }
 
     /// Reads the settings when a program starts.
@@ -797,6 +1000,7 @@ impl Config {
                     keyboard: system_keyboard(),
                     ..Default::default()
                 };
+                config.fit_computer();
                 if env::var("LANG").is_ok_and(|lang| lang.starts_with("cs")) {
                     config.language = Language::Czech;
                 }
@@ -825,6 +1029,7 @@ impl Config {
 fn parse(text: &str) -> Result<Config, toml::de::Error> {
     let mut config: Config = toml::from_str(text)?;
     config.taskbar.update();
+    config.desktop_menu.update();
     Ok(config)
 }
 
@@ -952,6 +1157,39 @@ mod tests {
         bar.move_item((Zone::Left, 1), (Zone::Left, 1));
         bar.move_item((Zone::Left, 1), (Zone::Left, 2));
         assert_eq!(bar, new());
+    }
+
+    #[test]
+    fn an_unchanged_menu_gets_new_items() {
+        let mut items = DesktopMenu::default().items;
+        items.retain(|item| {
+            ![Action::Paste, Action::Widgets]
+                .map(MenuItem::Action)
+                .contains(item)
+        });
+        let read = |items: &[MenuItem]| {
+            let mut config = Config::default();
+            config.desktop_menu.items = items.to_vec();
+            parse(&toml::to_string_pretty(&config).unwrap()).unwrap()
+        };
+        assert_eq!(read(&items).desktop_menu, DesktopMenu::default());
+        items.pop();
+        assert_eq!(read(&items).desktop_menu.items, items);
+    }
+
+    #[test]
+    fn widgets_and_feedback() {
+        let text = "[feedback]\nloudness = 0.2\n[feedback.volume]\npopup = false\nsound = \"off\"\n\
+                    [[widgets.items]]\nkind = \"analog-clock\"\nx = 40\n";
+        let config = parse(text).unwrap();
+        assert!(!config.feedback.volume.popup && config.feedback.mute.popup);
+        let widget = &config.widgets.items[0];
+        assert_eq!(
+            (widget.kind, widget.x, widget.size),
+            (WidgetKind::AnalogClock, 40, 1.0)
+        );
+        let saved = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(parse(&saved).unwrap(), config);
     }
 
     #[test]

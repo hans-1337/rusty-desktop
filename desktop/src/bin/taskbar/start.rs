@@ -87,7 +87,7 @@ impl Taskbar {
             let hint = t("Type to search for apps", "Pište a hledejte aplikace");
             if ui.field("search", area, &mut self.start.search, hint, false, true) {
                 self.start.selected = 0;
-                ui.memory.scroll_to_top();
+                ui.memory.scroll_to_top("apps");
             }
             y += 50.0;
         }
@@ -123,7 +123,7 @@ impl Taskbar {
             if ui.button("all", button, label, Kind::Normal) {
                 self.start.all = !self.start.all;
                 self.start.selected = 0;
-                ui.memory.scroll_to_top();
+                ui.memory.scroll_to_top("apps");
             }
         }
         y += 38.0;

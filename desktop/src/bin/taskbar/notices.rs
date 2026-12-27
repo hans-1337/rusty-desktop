@@ -13,6 +13,7 @@ use cosmic_client_toolkit::cosmic_protocols::toplevel_info::v1::client::zcosmic_
 use desktop::{
     canvas::Rect,
     config::{Config, Corner, Edge, NotifyingApp, Show, Visibility},
+    files,
     lang::t,
     modules::Module,
     panels::BAD,
@@ -291,9 +292,29 @@ impl Taskbar {
                 self.show_app(&notice);
                 self.notice_command(id, None);
             }
+            Some(key) if notice.sender.is_empty() => {
+                self.use_own_notice(&notice, key);
+                self.notices.remove(id);
+            }
             Some(key) => self.ask_token(id, key),
         }
         self.notices_changed();
+    }
+
+    /// One of a screenshot.
+    fn use_own_notice(&mut self, notice: &Notice, key: &str) {
+        let Some(file) = &notice.file else {
+            return;
+        };
+        match (key, file.parent()) {
+            ("folder", Some(folder)) => files::open_folder(folder, &self.config.modules),
+            ("trash", _) => {
+                if let Err(err) = files::move_to_trash(file) {
+                    eprintln!("Couldn't move {} to the trash: {err}", file.display());
+                }
+            }
+            _ => files::open_file(file.clone()),
+        }
     }
 
     fn show_app(&self, notice: &Notice) {
@@ -576,6 +597,8 @@ fn expired(gone: Vec<Notice>) {
 /// How a notification is laid out: what is where depends on how long the text is.
 struct Card {
     height: f32,
+    /// How high the picture is, if that is above the text.
+    large: f32,
     title: Vec<String>,
     text: Vec<String>,
     /// Where the texts start and how wide they are, from the edge of the card.
@@ -595,7 +618,13 @@ const BUTTON: f32 = 30.0;
 impl Card {
     /// `lines` is how much of a long text can be read.
     fn new(ui: &mut Ui, notice: &Notice, width: f32, lines: usize) -> Self {
-        let picture = notice.picture.is_some();
+        let above = notice.picture.as_ref().filter(|_| notice.large);
+        let picture = notice.picture.is_some() && !notice.large;
+        let large = above.map_or(0.0, |picture| {
+            // It is twice as large as on the screen, see `PREVIEW`.
+            let zoom = ((width - 2.0 * PAD) / picture.width() as f32).min(0.5);
+            (picture.height() as f32 * zoom).round() + 10.0
+        });
         let left = PAD + if picture { PICTURE + 12.0 } else { 0.0 };
         let width = width - left - PAD;
         let title = ui.lines(&notice.title, ui.bold(TEXT + 0.5), width, 2);
@@ -604,7 +633,7 @@ impl Card {
         if picture {
             height = height.max(PICTURE);
         }
-        let mut height = TOP + height + 12.0;
+        let mut height = TOP + large + height + 12.0;
         let buttons = height;
         // Long labels need the whole width.
         let count = notice.buttons.len();
@@ -621,6 +650,7 @@ impl Card {
         }
         Card {
             height: height.round(),
+            large,
             title,
             text,
             left,
@@ -665,11 +695,18 @@ impl Card {
             act = Some(Act::Close(id));
         }
 
-        if let Some(picture) = &notice.picture {
+        if let Some(picture) = notice.picture.as_ref().filter(|_| notice.large) {
+            let height = self.large - 10.0;
+            let width = height * picture.width() as f32 / picture.height() as f32;
+            let middle = area.middle().0;
+            let place = Rect::new(middle - width / 2.0, area.y + TOP, width, height);
+            ui.photo(place, picture.as_ref().as_ref());
+            ui.outline(place, 0.0, ui.theme.border);
+        } else if let Some(picture) = &notice.picture {
             let place = Rect::new(area.x + PAD, area.y + TOP + 2.0, PICTURE, PICTURE);
             ui.photo(place, picture.as_ref().as_ref());
         }
-        let mut y = area.y + TOP;
+        let mut y = area.y + TOP + self.large;
         for text in &self.title {
             let line = Rect::new(area.x + self.left, y, self.width, TITLE_LINE);
             ui.text(line, Align::Left, ui.bold(TEXT + 0.5), text);
@@ -753,6 +790,8 @@ mod tests {
             title: String::new(),
             text: String::new(),
             picture: None,
+            large: false,
+            file: None,
             buttons: vec![Action {
                 key: "a".into(),
                 label: "A".into(),

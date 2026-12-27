@@ -24,6 +24,9 @@ pub struct Rows {
     card: Option<f32>,
     /// How many cards there were.
     count: usize,
+    /// Makes a difference between controls that are called the same.
+    pub group: &'static str,
+    pub group_number: usize,
 }
 
 const ROW: f32 = 52.0;
@@ -39,6 +42,8 @@ impl Rows {
             page,
             card: None,
             count: 0,
+            group: "",
+            group_number: 0,
         }
     }
 
@@ -137,7 +142,12 @@ impl Rows {
 
     pub fn switch(&mut self, ui: &mut Ui, text: &str, help: &str, on: &mut bool) -> bool {
         let area = self.row(ui, text, help, 40.0);
-        ui.switch(("switch", text), area.right(), area.middle().1, on)
+        ui.switch(
+            ("switch", text, self.group),
+            area.right(),
+            area.middle().1,
+            on,
+        )
     }
 
     pub fn choices(
@@ -153,7 +163,7 @@ impl Rows {
             .fold(0.0, f32::max);
         let width = (longest + 28.0) * labels.len() as f32;
         let area = self.row(ui, text, help, width);
-        ui.choices(("choices", text), area, labels, chosen)
+        ui.choices(("choices", text, self.group), area, labels, chosen)
     }
 
     /// Many choices, in a list that opens with a click.
@@ -176,7 +186,7 @@ impl Rows {
         chosen: &mut usize,
     ) -> bool {
         let area = self.row(ui, text, help, 230.0);
-        let name = ("select", text);
+        let name = ("select", text, self.group);
         let open = ui.flag(name);
         let response = ui.touch(name, area);
         ui.fill(area, ui.radius(), ui.theme.control);
@@ -235,7 +245,7 @@ impl Rows {
         let area = self.row(ui, text, "", 280.0);
         let mut position = (*value - from) / (to - from);
         let bar = Rect::new(area.x, area.y, area.w - 60.0, area.h);
-        if ui.slider(("slider", text), bar, &mut position) {
+        if ui.slider(("slider", text, self.group), bar, &mut position) {
             let new = from + position * (to - from);
             *value = (new / step).round() * step;
         }
@@ -252,7 +262,7 @@ impl Rows {
         value: &mut String,
     ) -> bool {
         self.input(ui, text, help, hint, value, false);
-        let focused = ui.memory.focus == Some(desktop::ui::id(("field", text)));
+        let focused = ui.memory.focus == Some(desktop::ui::id(("field", text, self.group)));
         focused && ui.input.key == Some(Key::Enter) && !value.trim().is_empty()
     }
 
@@ -267,7 +277,52 @@ impl Rows {
         secret: bool,
     ) -> bool {
         let area = self.row(ui, text, help, 240.0);
-        ui.field(("field", text), area, value, hint, secret, false)
+        ui.field(
+            ("field", text, self.group),
+            area,
+            value,
+            hint,
+            secret,
+            false,
+        )
+    }
+
+    /// A keyboard shortcut. After a click, the next keys are the new one.
+    pub fn keys(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        text: &str,
+        help: &str,
+        current: &str,
+    ) -> Option<String> {
+        let area = self.row(ui, text, help, 210.0);
+        let name = ("keys", self.page, index);
+        let waiting = ui.flag(name);
+        let kind = if waiting { Kind::Accent } else { Kind::Normal };
+        let label = match current {
+            _ if waiting => t("Press the keys…", "Stiskněte klávesy…"),
+            "" => t("None", "Žádná"),
+            keys => keys,
+        };
+        if ui.button(name, area, label, kind) {
+            ui.set_flag(name, !waiting);
+            return None;
+        }
+        let keys = ui.input.shortcut.take().filter(|_| waiting)?;
+        ui.input.key = None;
+        ui.set_flag(name, false);
+        match keys.as_str() {
+            "Escape" => None,
+            "BackSpace" | "Delete" => Some(String::new()),
+            _ => Some(keys),
+        }
+    }
+
+    /// Something that can only be read.
+    pub fn value(&mut self, ui: &mut Ui, text: &str, value: &str) {
+        let area = self.row(ui, text, "", 260.0);
+        ui.text(area, Align::Right, ui.dim(TEXT), value);
     }
 
     pub fn button(&mut self, ui: &mut Ui, text: &str, help: &str, label: &str) -> bool {

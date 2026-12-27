@@ -25,8 +25,11 @@ impl Taskbar {
     fn desktop_menu(&self) -> Vec<MenuItem> {
         let mut items: Vec<MenuItem> = Vec::new();
         let line = MenuItem::Action(Action::Line);
+        let paste = MenuItem::Action(Action::Paste);
+        let has_files = self.clipboard.has_files();
         for item in &self.config.desktop_menu.items {
-            let useless = *item == line && items.last().is_none_or(|last| *last == line);
+            let useless = *item == paste && !has_files
+                || *item == line && items.last().is_none_or(|last| *last == line);
             if !useless && is_available(item, &self.config.modules, self.config.desktop_icons.on) {
                 items.push(item.clone());
             }
@@ -102,12 +105,14 @@ impl Taskbar {
         match item {
             MenuItem::Action(Action::NewFolder) => self.create_file(files::new_folder),
             MenuItem::Action(Action::NewFile) => self.create_file(files::new_file),
+            MenuItem::Action(Action::Paste) => self.paste_icons(),
             MenuItem::Action(Action::SortIcons) => self.sort_icons(),
             MenuItem::Action(Action::Terminal) => run_command("terminal"),
             MenuItem::Action(Action::Files) => run_command("files"),
             MenuItem::Action(Action::Screenshot) => run_command("screenshot"),
             MenuItem::Action(Action::Lock) => run_command("lock"),
-            MenuItem::Action(Action::Wallpaper) => self.open_settings("look"),
+            MenuItem::Action(Action::Wallpaper) => self.open_settings("wallpaper"),
+            MenuItem::Action(Action::Widgets) => self.open_settings("widgets"),
             MenuItem::Action(Action::Displays) => self.open_settings("displays"),
             MenuItem::Action(Action::Taskbar) => self.open_settings("taskbar"),
             MenuItem::Action(Action::Settings) => self.open_settings(""),

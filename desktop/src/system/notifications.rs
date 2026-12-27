@@ -51,6 +51,10 @@ pub struct Notice {
     pub text: String,
     /// The photo of a person, for example.
     pub picture: Option<Arc<Pixmap>>,
+    /// The picture is the most important part of it.
+    pub large: bool,
+    /// What it is about, if it comes from ourselves.
+    pub file: Option<std::path::PathBuf>,
     pub buttons: Vec<Action>,
     /// The app does something after a click on the notification.
     pub opens: bool,
@@ -118,6 +122,10 @@ fn tell<Body>(notice: &Notice, signal: &str, body: &Body)
 where
     Body: serde::Serialize + zbus::zvariant::DynamicType,
 {
+    // Nobody waits for an answer to our own ones.
+    if notice.sender.is_empty() {
+        return;
+    }
     let Some(bus) = BUS.get() else {
         return;
     };
@@ -264,6 +272,8 @@ impl Service {
             title: one_line(summary),
             text: plain_text(body),
             picture: read_picture(&hints, app_icon, &app).map(Arc::new),
+            large: false,
+            file: None,
             app,
             buttons,
             opens,

@@ -8,9 +8,13 @@
 //! - `popups.rs`: the other small windows, such as volume or calendar
 //! - `desktop_icons.rs`: the files and folders on the desktop
 //! - `desktop_menu.rs`: the menu of a right click on the desktop
+//! - `widgets.rs`: clocks and such on the wallpaper
+//! - `osd.rs`: shows the volume and such while it changes
+//! - `screenshot.rs`: pictures of the screen
 //! - `notices.rs`: notifications from apps
 //! - `programs.rs`: runs other programs that replace a part of the desktop
 //! - `wallpaper.rs`: the picture behind all windows
+//! - `moving.rs`: the same for wallpapers that move
 //! - `commands.rs`: commands for keyboard shortcuts, like `taskbar volume-up`
 //! - `handlers.rs`: receives messages from the window manager (over Wayland)
 //! - this file: keeps everything together
@@ -25,11 +29,15 @@ mod desktop_icons;
 mod desktop_menu;
 mod handlers;
 mod idle;
+mod moving;
 mod notices;
+mod osd;
 mod popups;
 mod programs;
+mod screenshot;
 mod start;
 mod wallpaper;
+mod widgets;
 
 use std::{collections::HashMap, os::fd::OwnedFd, thread, time::Duration};
 
@@ -43,20 +51,23 @@ use cosmic_client_toolkit::{
         },
     },
     keyboard_layout::KeyboardLayoutState,
+    screencopy::ScreencopyState,
     toplevel_info::ToplevelInfoState,
     toplevel_management::ToplevelManagerState,
     wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as WindowId,
+    workspace::WorkspaceState,
 };
 use desktop::{
     apps::{self, App},
     canvas::{Fonts, Rect},
+    clipboard::Clipboard,
     config::{self, Config, Edge, Item, Visibility, Zone},
-    cosmic,
+    cosmic, handle_clipboard,
     icons::Icons,
-    lang,
+    lang, live,
     modules::Module,
     panels::{BluetoothState, NetworkState},
-    system::{self, Event, Status, System, locale},
+    system::{Event, Status, System, audio::Which, locale},
     theme::Theme,
     touch::Touch,
     ui::{Input, Memory, Painter, Ui},
@@ -88,7 +99,10 @@ use smithay_client_toolkit::{
             },
         },
         protocols::{
-            wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+            wp::{
+                cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+                viewporter::client::wp_viewporter::WpViewporter,
+            },
             xdg::shell::client::xdg_positioner::{Anchor as Corner, ConstraintAdjustment, Gravity},
         },
     },
@@ -107,10 +121,14 @@ use crate::{
     buttons::{Button, Click, Window, buttons},
     desktop_icons::DesktopIcons,
     idle::Idle,
+    moving::Moving,
     notices::{NoticeWindow, Notices},
+    osd::{Change, Osd},
     popups::{Popup, Side},
     programs::Programs,
+    screenshot::{Mode as Shot, Screenshots},
     start::StartMenu,
+    widgets::Widgets,
 };
 
 /// Between the bar and its pop-ups, and between those and the screen's edge.
@@ -135,6 +153,7 @@ fn main() -> Result<()> {
     let (system, system_events) = System::start(true);
     let (pictures, finished_pictures) = channel();
     let (programs, ended_programs) = channel();
+    let (frames, finished_frames) = channel();
 
     let shm = Shm::bind(&globals, &qh)?;
     let mut taskbar = Taskbar {
@@ -151,6 +170,11 @@ fn main() -> Result<()> {
         seats: SeatState::new(&globals, &qh),
         cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
         activation: ActivationState::bind(&globals, &qh).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        screencopy: ScreencopyState::new(&globals, &qh),
+        workspaces: WorkspaceState::new(&registry, &qh),
+        shots: Screenshots::default(),
+        clipboard: Clipboard::new(&globals, &qh),
         pool: SlotPool::new(4096, &shm)?,
         shm,
         registry,
@@ -164,6 +188,10 @@ fn main() -> Result<()> {
         wallpapers: Vec::new(),
         icons: DesktopIcons::new(),
         pictures,
+        frames,
+        moving_count: 0,
+        widgets: Widgets::default(),
+        osd: Osd::default(),
         popup: None,
         flyout: None,
         notice_window: None,
@@ -173,6 +201,7 @@ fn main() -> Result<()> {
         seat: None,
         serial: 0,
         control: false,
+        shift: false,
         last_bar: 0,
         apps: HashMap::new(),
         app_of_window: HashMap::new(),
@@ -198,6 +227,7 @@ fn main() -> Result<()> {
         idle: Idle::new(&globals, &qh),
         config,
     };
+    taskbar.status.feedback = taskbar.config.feedback.clone();
     taskbar.find_pinned();
 
     WaylandSource::new(connection, queue)
@@ -230,6 +260,13 @@ fn main() -> Result<()> {
         .insert_source(finished_pictures, |event, _, taskbar| {
             if let ChannelEvent::Msg((key, picture)) = event {
                 taskbar.show_wallpaper(&key, &picture);
+            }
+        })
+        .map_err(|err| err.error)?;
+    handle
+        .insert_source(finished_frames, |event, _, taskbar| {
+            if let ChannelEvent::Msg((id, frame)) = event {
+                taskbar.frame_ready(id, frame);
             }
         })
         .map_err(|err| err.error)?;
@@ -268,6 +305,11 @@ pub struct Taskbar {
     pool: SlotPool,
     cursor_shapes: Option<CursorShapeManager>,
     activation: Option<ActivationState>,
+    viewporter: Option<WpViewporter>,
+    screencopy: ScreencopyState,
+    workspaces: WorkspaceState,
+    shots: Screenshots,
+    clipboard: Clipboard,
     windows: ToplevelInfoState,
     window_manager: ToplevelManagerState,
     layout_state: KeyboardLayoutState,
@@ -281,6 +323,11 @@ pub struct Taskbar {
     wallpapers: Vec<Wallpaper>,
     icons: DesktopIcons,
     pictures: Sender<(String, Pixmap)>,
+    /// The same for wallpapers that move, see `moving.rs`.
+    frames: Sender<(u64, live::Frame)>,
+    moving_count: u64,
+    widgets: Widgets,
+    osd: Osd,
     popup: Option<OpenPopup>,
     /// Belongs to the pop-up and opens next to it.
     flyout: Option<OpenPopup>,
@@ -295,6 +342,7 @@ pub struct Taskbar {
     serial: u32,
     /// The Ctrl key is down.
     control: bool,
+    shift: bool,
     /// The bar that the mouse was on last.
     last_bar: usize,
 
@@ -338,6 +386,8 @@ struct View {
     /// Zero until the window manager tells us.
     size: (f32, f32),
     scale: f32,
+    /// Everything in it is this much larger, for widgets.
+    zoom: f32,
     needs_draw: bool,
     /// Drawn, but not on the screen yet.
     picture: Option<Pixmap>,
@@ -365,6 +415,7 @@ struct Wallpaper {
     scale: u32,
     /// Names what is on the screen, see `Taskbar::update_wallpapers`.
     key: String,
+    moving: Option<Moving>,
 }
 
 struct OpenPopup {
@@ -394,6 +445,9 @@ enum Target {
     Flyout,
     Notices,
     Icons,
+    Osd,
+    Widget(usize),
+    Shot(usize),
 }
 
 /// What a pop-up belongs to.
@@ -408,6 +462,7 @@ impl View {
             memory: Memory::default(),
             size,
             scale,
+            zoom: 1.0,
             needs_draw: true,
             picture: None,
             waiting: false,
@@ -435,13 +490,18 @@ impl Taskbar {
             self.update_buttons();
         }
         self.update_icons();
+        self.update_widgets();
         self.hide_bars();
         let targets = (0..self.bars.len()).map(Target::Bar).chain([
             Target::Popup,
             Target::Flyout,
             Target::Notices,
             Target::Icons,
+            Target::Osd,
         ]);
+        let widgets = (0..self.widgets.windows.len()).map(Target::Widget);
+        let shots = (0..self.shots.windows.len()).map(Target::Shot);
+        let targets = targets.chain(widgets).chain(shots);
         for target in targets {
             let ready = |view: &mut View| view.needs_draw && !view.waiting;
             if self.view(target).is_some_and(ready) {
@@ -464,6 +524,9 @@ impl Taskbar {
         if let Some(window) = &mut self.icons.window {
             window.view.needs_draw = true;
         }
+        for window in &mut self.widgets.windows {
+            window.view.needs_draw = true;
+        }
     }
 
     fn view(&mut self, target: Target) -> Option<&mut View> {
@@ -478,6 +541,9 @@ impl Taskbar {
             Target::Flyout => Some(&mut self.flyout.as_mut()?.view),
             Target::Notices => Some(&mut self.notice_window.as_mut()?.view),
             Target::Icons => Some(&mut self.icons.window.as_mut()?.view),
+            Target::Osd => Some(&mut self.osd.window.as_mut()?.view),
+            Target::Widget(index) => Some(&mut self.widgets.windows.get_mut(index)?.view),
+            Target::Shot(index) => Some(&mut self.shots.windows.get_mut(index)?.view),
         }
     }
 
@@ -489,7 +555,9 @@ impl Taskbar {
                 return;
             };
             view.needs_draw = false;
-            let (size, scale) = (view.size, view.scale);
+            let zoom = view.zoom;
+            let size = (view.size.0 / zoom, view.size.1 / zoom);
+            let scale = view.scale * zoom;
             let mut memory = std::mem::take(&mut view.memory);
             let Some(mut painter) = self.painter.take() else {
                 return;
@@ -518,6 +586,9 @@ impl Taskbar {
                 (Target::Popup | Target::Flyout, None) => {}
                 (Target::Notices, _) => panel = self.draw_notices(&mut ui),
                 (Target::Icons, _) => self.draw_icons(&mut ui),
+                (Target::Osd, _) => self.draw_osd(&mut ui),
+                (Target::Widget(index), _) => self.draw_widget(&mut ui, index),
+                (Target::Shot(index), _) => self.draw_screenshot(&mut ui, index),
             }
             let picture = ui.finish();
             self.painter = Some(painter);
@@ -572,7 +643,7 @@ impl Taskbar {
                 None => return,
             },
             // All of it reacts, also between the icons.
-            Target::Icons => return,
+            Target::Icons | Target::Osd | Target::Widget(_) | Target::Shot(_) => return,
         };
         if *old == panel {
             return;
@@ -603,6 +674,18 @@ impl Taskbar {
             window.view.show(&mut self.pool, &self.qh, surface);
         }
         if let Some(window) = &mut self.icons.window {
+            let surface = window.layer.wl_surface();
+            window.view.show(&mut self.pool, &self.qh, surface);
+        }
+        if let Some(window) = &mut self.osd.window {
+            let surface = window.layer.wl_surface();
+            window.view.show(&mut self.pool, &self.qh, surface);
+        }
+        for window in &mut self.widgets.windows {
+            let surface = window.layer.wl_surface();
+            window.view.show(&mut self.pool, &self.qh, surface);
+        }
+        for window in &mut self.shots.windows {
             let surface = window.layer.wl_surface();
             window.view.show(&mut self.pool, &self.qh, surface);
         }
@@ -756,6 +839,7 @@ impl Taskbar {
         if let Some(window) = &mut self.notice_window {
             window.view.needs_draw = true;
         }
+        self.tick_widgets();
         let step = if self.config.clock.seconds { 1 } else { 60 };
         // CANCEL_ON_SET: also wake up when the clock jumps, because someone
         // changed it or the computer was asleep.
@@ -784,11 +868,19 @@ impl Taskbar {
         if let Event::Sleep(news) = event {
             return self.sleep_news(news);
         }
+        if let Event::KeyboardLight(level) = event {
+            return self.changed(Change::KeyboardLight(level));
+        }
         let menu = matches!(event, Event::TrayMenu(_));
         let battery = matches!(event, Event::Battery(..));
+        let batteries = self.status.cells.len();
         self.status.apply(event);
         if battery {
             self.update_idle();
+            self.update_moving();
+            if self.status.cells.len() != batteries {
+                self.resize_battery_widgets();
+            }
         }
         if menu
             && !self.status.tray_menu.is_empty()
@@ -821,6 +913,10 @@ impl Taskbar {
             return;
         }
         let old = std::mem::replace(&mut self.config, config);
+        self.status.feedback = self.config.feedback.clone();
+        if self.config.feedback.place != old.feedback.place {
+            self.close_osd();
+        }
         let new = &self.config;
         lang::set(new.language);
         cosmic::apply(new);
@@ -854,6 +950,7 @@ impl Taskbar {
             self.find_pinned();
         }
         self.update_wallpapers();
+        self.update_moving();
         if self.config.modules != old.modules || self.config.look.wallpaper != old.look.wallpaper {
             self.programs.try_again();
             self.update_programs();
@@ -899,7 +996,17 @@ impl Taskbar {
             }
             "do-not-disturb" => self.change_do_not_disturb(),
             "lock" => self.lock::<()>(None),
-            "brightness" => self.system.read_brightness(),
+            "screenshot" => self.take_screenshot(None),
+            "screenshot-window" => self.take_screenshot(Some(Shot::Window)),
+            "screenshot-screen" => self.take_screenshot(Some(Shot::Screen)),
+            "volume-up" => self.change_volume(0.05),
+            "volume-down" => self.change_volume(-0.05),
+            "mute" => self.toggle_mute(Which::Speaker),
+            "mute-mic" => self.toggle_mute(Which::Microphone),
+            "brightness-up" => self.change_brightness(0.05),
+            "brightness-down" => self.change_brightness(-0.05),
+            "keyboard-light-up" => self.change_keyboard_light(true),
+            "keyboard-light-down" => self.change_keyboard_light(false),
             _ => eprintln!("Unknown command: {command}"),
         }
     }
@@ -1029,17 +1136,23 @@ impl Taskbar {
             layer,
             size: (0, 0),
             key: String::new(),
+            moving: None,
         });
     }
 
     fn update_wallpapers(&mut self) {
-        let look = &self.config.look;
-        for wallpaper in &mut self.wallpapers {
+        for index in 0..self.wallpapers.len() {
+            let look = &self.config.look;
+            let wallpaper = &mut self.wallpapers[index];
             let width = wallpaper.size.0 * wallpaper.scale;
             let height = wallpaper.size.1 * wallpaper.scale;
             // Everything that changes the picture.
             let source = match look.wallpaper.as_str() {
                 "" => format!("{} {}", look.dark, look.accent),
+                name if live::is_live(name) => {
+                    let colors = format!("{} {}", look.dark, look.accent);
+                    format!("{colors} {:?} {} {name}", look.wallpaper_fit, look.live_fps)
+                }
                 file => format!("{:?} {file}", look.wallpaper_fit),
             };
             let key = format!("{width} {height} {source}");
@@ -1047,6 +1160,10 @@ impl Taskbar {
                 continue;
             }
             wallpaper.key = key.clone();
+            if self.move_wallpaper(index) {
+                continue;
+            }
+            let look = &self.config.look;
             let (look, pictures) = (look.clone(), self.pictures.clone());
             thread::spawn(move || {
                 if let Some(picture) = wallpaper::draw(&look, width, height) {
@@ -1297,7 +1414,11 @@ impl Taskbar {
         let mut parents = wallpapers.map(|parent| (&parent.layer, &parent.output));
         let icons = self.icons.window.as_ref();
         let icons = icons.map(|parent| (&parent.layer, &parent.output));
-        let Some((_, output)) = parents.find(|(parent, _)| *parent == layer).or(icons) else {
+        let mut widgets = (self.widgets.windows.iter()).map(|it| (&it.layer, &it.output));
+        let parent = (parents.find(|(parent, _)| *parent == layer))
+            .or_else(|| widgets.find(|(parent, _)| *parent == layer))
+            .or(icons);
+        let Some((_, output)) = parent else {
             return;
         };
         let Ok(position) = XdgPositioner::new(&self.xdg_shell) else {
@@ -1336,9 +1457,4 @@ impl OpenPopup {
     }
 }
 
-/// Only for `commands.rs`.
-fn change_brightness(by: f32) {
-    if let Some(brightness) = system::power::brightness() {
-        system::power::set_brightness(brightness + by);
-    }
-}
+handle_clipboard!(Taskbar);

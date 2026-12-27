@@ -111,6 +111,7 @@ impl Module {
             Module::Terminal => {
                 const {
                     &[
+                        known("rex", "rex"),
                         known("kitty", "kitty"),
                         known("foot", "foot"),
                         known("Alacritty", "alacritty"),
@@ -125,6 +126,7 @@ impl Module {
             Module::Files => {
                 const {
                     &[
+                        known("rexplorer", "rexplorer"),
                         known("Dolphin", "dolphin"),
                         known("Nautilus", "nautilus"),
                         known("Thunar", "thunar"),
@@ -202,7 +204,11 @@ impl Module {
     pub fn is_built_in(self) -> bool {
         matches!(
             self,
-            Module::Taskbar | Module::Start | Module::Notifications | Module::Wallpaper
+            Module::Taskbar
+                | Module::Start
+                | Module::Notifications
+                | Module::Wallpaper
+                | Module::Screenshot
         )
     }
 

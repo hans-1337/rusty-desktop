@@ -8,6 +8,7 @@
 pub mod about;
 pub mod audio;
 pub mod bluetooth;
+pub mod hardware;
 pub mod locale;
 pub mod network;
 pub mod notifications;
@@ -29,6 +30,8 @@ use zbus::{
     zvariant::{OwnedValue, Value},
 };
 
+use crate::sounds::Player;
+
 #[derive(Default)]
 pub struct Status {
     pub audio: audio::Audio,
@@ -43,6 +46,8 @@ pub struct Status {
     pub charge_limit: Option<power::ChargeLimit>,
     pub profiles: power::Profiles,
     pub brightness: Option<f32>,
+    /// What to play when something changes, from the settings.
+    pub feedback: crate::config::Feedback,
     pub tray: Vec<tray::Item>,
     /// The menu of the background app that was clicked last.
     pub tray_menu: Vec<tray::MenuLine>,
@@ -61,6 +66,8 @@ pub enum Event {
     ChargeLimit(Option<power::ChargeLimit>),
     Profiles(power::Profiles),
     Brightness(Option<f32>),
+    /// A key changed the light of the keyboard. For the taskbar only.
+    KeyboardLight(f32),
     /// For the taskbar, it isn't a part of `Status`.
     Notification(notifications::Message),
     /// The same goes for this one.
@@ -85,7 +92,7 @@ impl Status {
             Event::ChargeLimit(limit) => self.charge_limit = limit,
             Event::Profiles(profiles) => self.profiles = profiles,
             Event::Brightness(brightness) => self.brightness = brightness,
-            Event::Notification(_) | Event::Sleep(_) => {}
+            Event::Notification(_) | Event::Sleep(_) | Event::KeyboardLight(_) => {}
             Event::Tray(tray) => self.tray = tray,
             Event::TrayMenu(menu) => self.tray_menu = menu,
             Event::Done(result) => {
@@ -103,6 +110,7 @@ type Job = Box<dyn FnOnce() + Send>;
 pub struct System {
     events: Sender<Event>,
     jobs: mpsc::Sender<(&'static str, Job)>,
+    pub sounds: Player,
 }
 
 impl System {
@@ -124,7 +132,11 @@ impl System {
                 }
             }
         });
-        let system = System { events, jobs };
+        let system = System {
+            events,
+            jobs,
+            sounds: Player::start(),
+        };
         audio::watch(system.clone());
         bluetooth::watch(system.clone());
         network::watch(system.clone());
@@ -133,6 +145,7 @@ impl System {
             tray::watch(system.clone());
             notifications::watch(system.clone());
             sleep::watch(system.clone());
+            power::watch_keyboard_light(system.clone());
         }
         (system, receiver)
     }

@@ -4,11 +4,15 @@
 //!
 //! - `config.rs`: all settings, and the file they are saved in
 //! - `theme.rs`: the colors that follow from the settings
+//! - `clipboard.rs`: copying and pasting
 //! - `lang.rs`: English and Czech
 //! - `canvas.rs`: draws shapes, text and pictures
 //! - `icons.rs`: app icons and the small line icons
 //! - `ui.rs`: buttons, switches, sliders and so on
+//! - `live.rs`: wallpapers that move
+//! - `sounds.rs`: short sounds, for example for the volume
 //! - `panels.rs`: sound, Wi-Fi and battery, for the taskbar and for Settings
+//! - `app_settings.rs`: pages of other apps in the Settings app
 //! - `apps.rs`: finds installed apps and starts them
 //! - `modules.rs`: which parts can be replaced by other programs
 //! - `system/`: sound, network, battery, background apps
@@ -16,16 +20,20 @@
 //! - `touch.rs`: lets a finger do what the mouse does
 //! - `wayland.rs`: puts drawings on the screen, reads the keyboard
 
+pub mod app_settings;
 pub mod apps;
 pub mod canvas;
+pub mod clipboard;
 pub mod config;
 pub mod cosmic;
 pub mod files;
 pub mod icons;
 pub mod lang;
+pub mod live;
 pub mod menus;
 pub mod modules;
 pub mod panels;
+pub mod sounds;
 pub mod system;
 pub mod theme;
 pub mod touch;

@@ -72,6 +72,9 @@ pub struct Input {
     pub wheel: bool,
     pub key: Option<Key>,
     pub text: String,
+    /// The key that was pressed, with all others that are held down, such as
+    /// "Ctrl+Shift+T". See `shortcut` in wayland.rs.
+    pub shortcut: Option<String>,
 }
 
 /// What a window remembers between two runs.
@@ -185,8 +188,15 @@ impl Memory {
         self.held.is_some() || self.at_mouse() != self.hovered
     }
 
-    pub fn scroll_to_top(&mut self) {
-        self.scrolls.clear();
+    /// Forgets that a button is down: something else uses that now.
+    pub fn release(&mut self) {
+        self.held = None;
+        self.dragging = false;
+    }
+
+    /// Another page starts at its top again.
+    pub fn scroll_to_top(&mut self, name: impl Hash) {
+        self.scrolls.remove(&id(name));
     }
 
     // For the touchscreen, see `touch.rs`.
@@ -411,6 +421,14 @@ impl<'a> Ui<'a> {
         self.canvas.outline(area, radius, width, color);
     }
 
+    pub fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        self.canvas.stroke(points, width, color);
+    }
+
+    pub fn shape(&mut self, points: &[(f32, f32)], color: Color) {
+        self.canvas.shape(points, color);
+    }
+
     pub fn photo(&mut self, area: Rect, picture: PixmapRef) {
         self.canvas.photo(area, picture);
     }
@@ -433,6 +451,11 @@ impl<'a> Ui<'a> {
         let pixels = (size * self.canvas.scale).round() as u32;
         let icon = self.painter.icons.file(names, folder, pixels);
         (self.canvas).picture(x - size / 2.0, y - size / 2.0, icon.as_ref());
+    }
+
+    /// See `Canvas::uncover`.
+    pub fn uncover(&mut self, area: Rect, picture: &tiny_skia::Pixmap) {
+        self.canvas.uncover(area, picture);
     }
 
     /// A picture that has the right size already.

@@ -72,6 +72,20 @@ impl Taskbar {
         if (self.icons.window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface) {
             return Some(Target::Icons);
         }
+        let widgets = &self.widgets.windows;
+        if let Some(index) =
+            (widgets.iter()).position(|window| window.layer.wl_surface() == surface)
+        {
+            return Some(Target::Widget(index));
+        }
+        let shots = &self.shots.windows;
+        if let Some(index) = (shots.iter()).position(|window| window.layer.wl_surface() == surface)
+        {
+            return Some(Target::Shot(index));
+        }
+        if (self.osd.window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface) {
+            return Some(Target::Osd);
+        }
         let bar = (self.bars.iter()).position(|bar| bar.layer.wl_surface() == surface)?;
         Some(Target::Bar(bar))
     }
@@ -101,14 +115,26 @@ impl Taskbar {
                 self.notices_changed();
             }
         }
+        let window = self.osd.window.as_ref();
+        if window.is_some_and(|window| gone(&window.output, &window.layer)) {
+            self.osd.window = None;
+        }
+        let windows = &mut self.shots.windows;
+        windows.retain(|window| !gone(&window.output, &window.layer));
+        // The rest opens again on another screen.
+        let windows = &mut self.widgets.windows;
+        windows.retain(|window| !gone(&window.output, &window.layer));
         self.wallpapers
             .retain(|wallpaper| !gone(&wallpaper.output, &wallpaper.layer));
     }
 
     fn key(&mut self, event: &KeyEvent) {
+        if !self.shots.windows.is_empty() {
+            return self.screenshot_key(event.keysym);
+        }
         let Some(popup) = &self.popup else {
             if self.icons.has_keyboard {
-                self.icons_key(event.keysym);
+                self.icons_key(event);
             }
             return;
         };
@@ -153,7 +179,14 @@ impl Touched for Taskbar {
         if let PointerEventKind::Enter { serial } = event.kind
             && let Some(cursor) = self.mouse.as_ref().and_then(|mouse| mouse.cursor.as_ref())
         {
-            cursor.set_shape(serial, Shape::Default);
+            let choosing = matches!(self.target(&event.surface), Some(Target::Shot(_)));
+            cursor.set_shape(
+                serial,
+                match choosing {
+                    true => Shape::Crosshair,
+                    false => Shape::Default,
+                },
+            );
         }
         if let PointerEventKind::Press { serial, .. } = event.kind {
             self.serial = serial;
@@ -179,18 +212,32 @@ impl Touched for Taskbar {
         if let Target::Bar(index) = target {
             self.last_bar = index;
         }
-        if target == Target::Icons && matches!(event.kind, PointerEventKind::Press { .. }) {
+        let on_desktop = matches!(target, Target::Icons | Target::Widget(_));
+        if on_desktop && matches!(event.kind, PointerEventKind::Press { .. }) {
             self.close_popup();
+        }
+        if let Target::Widget(index) = target
+            && self.hold_widget(index, event)
+        {
+            return;
         }
         let Some(view) = self.view(target) else {
             return;
         };
+        let zoom = view.zoom;
         let position = match event.kind {
             PointerEventKind::Leave { .. } => None,
-            _ => Some((event.position.0 as f32, event.position.1 as f32)),
+            _ => Some((
+                event.position.0 as f32 / zoom,
+                event.position.1 as f32 / zoom,
+            )),
         };
         view.needs_draw |= view.memory.move_mouse(position) || view.memory.moving;
 
+        // What is chosen follows the mouse, also where nothing else changes.
+        if matches!(target, Target::Shot(_)) {
+            view.needs_draw = true;
+        }
         if target == Target::Notices {
             self.hold_notices(position.is_some());
         }
@@ -242,7 +289,11 @@ impl KeyboardHandler for Taskbar {
         _: &[Keysym],
     ) {
         self.serial = serial;
-        self.icons.has_keyboard = self.target(surface) == Some(Target::Icons);
+        let target = self.target(surface);
+        self.icons.has_keyboard = target == Some(Target::Icons);
+        if matches!(target, Some(Target::Shot(_))) {
+            self.screenshot_has_keyboard();
+        }
     }
 
     fn leave(
@@ -300,6 +351,7 @@ impl KeyboardHandler for Taskbar {
         _: u32,
     ) {
         self.control = modifiers.ctrl;
+        self.shift = modifiers.shift;
     }
 }
 
@@ -427,6 +479,29 @@ impl LayerShellHandler for Taskbar {
             window.view.size = (width as f32, height as f32);
             window.view.needs_draw = true;
         }
+        let widgets = self
+            .widgets
+            .windows
+            .iter_mut()
+            .map(|it| (&it.layer, &mut it.view));
+        let osd = self
+            .osd
+            .window
+            .iter_mut()
+            .map(|it| (&it.layer, &mut it.view));
+        let shots = self
+            .shots
+            .windows
+            .iter_mut()
+            .map(|it| (&it.layer, &mut it.view));
+        for (_, view) in widgets
+            .chain(osd)
+            .chain(shots)
+            .filter(|(other, _)| *other == layer)
+        {
+            view.size = (width as f32, height as f32);
+            view.needs_draw = true;
+        }
         let wallpaper = (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer == *layer);
         if let Some(wallpaper) = wallpaper {
             wallpaper.size = (width, height);
@@ -488,6 +563,13 @@ impl CompositorHandler for Taskbar {
             && let Some(view) = self.any_view(target)
         {
             view.waiting = false;
+            return;
+        }
+        let wallpaper =
+            (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer.wl_surface() == surface);
+        if let Some(moving) = wallpaper.and_then(|it| it.moving.as_mut()) {
+            moving.waiting = false;
+            self.show_moving(surface);
         }
     }
 
@@ -524,6 +606,7 @@ impl SeatHandler for Taskbar {
         seat: WlSeat,
         capability: Capability,
     ) {
+        self.clipboard.add_seat(qh, &seat);
         match capability {
             Capability::Pointer if self.mouse.is_none() => {
                 let Ok(pointer) = self.seats.get_pointer(qh, &seat) else {

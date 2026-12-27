@@ -85,13 +85,18 @@ pub fn file_name(path: &Path) -> String {
 pub fn desktop_folder() -> PathBuf {
     let home = env::home_dir().unwrap_or_default();
     let text = fs::read_to_string(config_home().join("user-dirs.dirs")).unwrap_or_default();
-    chosen_folder(&text, &home).unwrap_or_else(|| home.join("Desktop"))
+    chosen_folder(&text, &home, "DESKTOP").unwrap_or_else(|| home.join("Desktop"))
 }
 
-fn chosen_folder(text: &str, home: &Path) -> Option<PathBuf> {
-    let line = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("XDG_DESKTOP_DIR="))?;
+pub fn pictures_folder() -> PathBuf {
+    let home = env::home_dir().unwrap_or_default();
+    let text = fs::read_to_string(config_home().join("user-dirs.dirs")).unwrap_or_default();
+    chosen_folder(&text, &home, "PICTURES").unwrap_or_else(|| home.join("Pictures"))
+}
+
+fn chosen_folder(text: &str, home: &Path, kind: &str) -> Option<PathBuf> {
+    let name = format!("XDG_{kind}_DIR=");
+    let line = (text.lines()).find_map(|line| line.trim().strip_prefix(&name))?;
     let value = line.trim_matches('"').trim_end_matches('/');
     let folder = match value.strip_prefix("$HOME") {
         Some(rest) => home.join(rest.trim_start_matches('/')),
@@ -180,7 +185,7 @@ pub fn complain(text: String) {
     });
 }
 
-fn open_folder(folder: &Path, modules: &Modules) {
+pub fn open_folder(folder: &Path, modules: &Modules) {
     if let Some(command) = Module::Files.command(modules) {
         // The folder is not a part of the command, so its name can be anything.
         let command = format!("{command} \"$0\"");
@@ -228,7 +233,7 @@ fn app_for(path: &Path) -> Option<App> {
 }
 
 /// Opens it in the app that is set for such files.
-fn open_file(path: PathBuf) {
+pub fn open_file(path: PathBuf) {
     thread::spawn(move || {
         // "xdg-open" doesn't know our terminal, which editors like vim need.
         if let Some(app) = app_for(&path) {
@@ -309,9 +314,135 @@ pub fn move_into(path: &Path, folder: &Path) -> io::Result<()> {
     move_to(path, &folder.join(path.file_name().unwrap_or_default()))
 }
 
-/// Moves it to the trash, where file managers can bring it back.
+/// Something that can be taken back with Ctrl+Z.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Undo {
+    /// Where it was, and where it is now.
+    Moved(PathBuf, PathBuf),
+    /// The same for the trash, which also has a note about it.
+    Trashed(PathBuf, PathBuf),
+    /// It didn't exist before. Undoing this puts it into the trash.
+    Created(PathBuf),
+}
+
+impl Undo {
+    pub fn run(&self) -> io::Result<()> {
+        match self {
+            Undo::Moved(from, to) => move_or_copy(to, from),
+            Undo::Trashed(from, to) => {
+                move_or_copy(to, from)?;
+                let mut note = to.file_name().unwrap_or_default().to_owned();
+                note.push(".trashinfo");
+                let trash = to.parent().and_then(Path::parent);
+                if let Some(trash) = trash {
+                    let _ = fs::remove_file(trash.join("info").join(note));
+                }
+                Ok(())
+            }
+            Undo::Created(path) => move_to_trash(path).map(|_| ()),
+        }
+    }
+}
+
+/// Also to another disk, where the files have to be copied.
+fn move_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+    match move_to(from, to) {
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            if to.symlink_metadata().is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            copy_all(from, to)?;
+            remove(from)
+        }
+        result => result,
+    }
+}
+
+/// A file, or a folder with everything in it. Links stay links.
+fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
+    let kind = from.symlink_metadata()?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+    } else if kind.is_dir() {
+        // Read before: the copy could be inside of the folder.
+        let entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
+        fs::create_dir(to)?;
+        for entry in entries {
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        fs::set_permissions(to, from.metadata()?.permissions())
+    } else if kind.is_file() {
+        fs::copy(from, to).map(|_| ())
+    } else {
+        let text = t(
+            "This kind of file can't be copied",
+            "Tento druh souboru nelze kopírovat",
+        );
+        Err(io::Error::new(io::ErrorKind::Unsupported, text))
+    }
+}
+
+/// Deletes it for good.
+pub fn remove(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata()?.is_dir() {
+        true => fs::remove_dir_all(path),
+        false => fs::remove_file(path),
+    }
+}
+
+/// Copies or moves files into a folder. Copies next to the original get a new
+/// name. Returns what was done, and the first problem.
+pub fn paste(files: &[PathBuf], folder: &Path, cut: bool) -> (Vec<Undo>, io::Result<()>) {
+    let mut done = Vec::new();
+    let mut result = Ok(());
+    for from in files {
+        let name = from.file_name().unwrap_or_default();
+        let same = from.parent() == Some(folder);
+        if cut && same {
+            continue;
+        }
+        let outcome = if folder.starts_with(from) {
+            let text = t(
+                "A folder can't be put into itself",
+                "Složku nelze vložit do ní samotné",
+            );
+            Err(io::Error::new(io::ErrorKind::InvalidInput, text))
+        } else if cut {
+            let to = folder.join(name);
+            move_or_copy(from, &to).map(|_| Undo::Moved(from.clone(), to))
+        } else {
+            let to = copy_name(from, folder);
+            let copied = copy_all(from, &to);
+            if copied.is_err() {
+                // Half a copy is of no use.
+                let _ = remove(&to);
+            }
+            copied.map(|_| Undo::Created(to))
+        };
+        match outcome {
+            Ok(undo) => done.push(undo),
+            Err(err) => result = result.and(Err(err)),
+        }
+    }
+    (done, result)
+}
+
+/// "photo.jpg", or "photo (copy).jpg" if that exists already.
+fn copy_name(from: &Path, folder: &Path) -> PathBuf {
+    let name = file_name(from);
+    let plain = folder.join(&name);
+    if plain.symlink_metadata().is_err() {
+        return plain;
+    }
+    let dot = name.rfind('.').filter(|dot| *dot > 0 && !from.is_dir());
+    let (start, end) = name.split_at(dot.unwrap_or(name.len()));
+    free_name(folder, &format!("{start} ({})", t("copy", "kopie")), end)
+}
+
+/// Moves it to the trash, where file managers can bring it back. Returns where
+/// it is then.
 /// See https://specifications.freedesktop.org/trash-spec/latest
-pub fn move_to_trash(path: &Path) -> io::Result<()> {
+pub fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
@@ -319,7 +450,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
     trash(path, &data.join("Trash"))
 }
 
-fn trash(path: &Path, trash: &Path) -> io::Result<()> {
+fn trash(path: &Path, trash: &Path) -> io::Result<PathBuf> {
     let (files, infos) = (trash.join("files"), trash.join("info"));
     fs::create_dir_all(&files)?;
     fs::create_dir_all(&infos)?;
@@ -336,16 +467,17 @@ fn trash(path: &Path, trash: &Path) -> io::Result<()> {
         };
         let info = infos.join(format!("{name}.trashinfo"));
         let created = OpenOptions::new().write(true).create_new(true).open(&info);
+        let to = files.join(name);
         let result = match created {
             Ok(mut file) => file
                 .write_all(text.as_bytes())
-                .and_then(|_| move_to(path, &files.join(name))),
+                .and_then(|_| move_or_copy(path, &to)),
             // Another file with this name is in there already.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(to),
             Err(err) => {
                 let _ = fs::remove_file(info);
                 if err.kind() != io::ErrorKind::AlreadyExists {
@@ -354,11 +486,11 @@ fn trash(path: &Path, trash: &Path) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    unreachable!("there is always another number")
 }
 
 /// Like in the address of a website: "%20" for a space.
-fn escaped(path: &Path) -> String {
+pub fn escaped(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut text = String::new();
     for byte in path.as_os_str().as_bytes() {
@@ -370,6 +502,22 @@ fn escaped(path: &Path) -> String {
         }
     }
     text
+}
+
+pub fn unescaped(text: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = text.as_bytes();
+    let mut path = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let code = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|code| u8::from_str_radix(code, 16).ok());
+        path.push(code.unwrap_or(bytes[index]));
+        index += if code.is_some() { 3 } else { 1 };
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(path))
 }
 
 // Places on the screen
@@ -436,7 +584,7 @@ mod tests {
     #[test]
     fn folder_of_the_desktop() {
         let home = Path::new("/home/me");
-        let find = |text| chosen_folder(text, home);
+        let find = |text| chosen_folder(text, home, "DESKTOP");
         assert_eq!(
             find("# a\nXDG_DESKTOP_DIR=\"$HOME/Plocha\"\n"),
             Some("/home/me/Plocha".into())
@@ -494,6 +642,54 @@ mod tests {
         fs::write(folder.join(".hidden"), "").unwrap();
         let names: Vec<_> = list(&folder).into_iter().map(|entry| entry.name).collect();
         assert_eq!(names, [file_name(&first), file_name(&second), "c d".into()]);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn copying_and_undoing() {
+        let folder = test_folder("paste");
+        let (from, to) = (folder.join("from"), folder.join("to"));
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("sub/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("nowhere", from.join("link")).unwrap();
+
+        let (done, result) = paste(&[from.clone()], &to, false);
+        result.unwrap();
+        assert_eq!(done, [Undo::Created(to.join("from"))]);
+        assert_eq!(fs::read_to_string(to.join("from/sub/a.txt")).unwrap(), "a");
+        assert!(to.join("from/link").is_symlink());
+
+        // A copy next to the original.
+        let file = from.join("sub/a.txt");
+        paste(&[file.clone()], &from.join("sub"), false).1.unwrap();
+        paste(&[file.clone()], &from.join("sub"), false).1.unwrap();
+        let word = t("copy", "kopie");
+        assert!(from.join(format!("sub/a ({word}).txt")).exists());
+        assert!(from.join(format!("sub/a ({word}) 2.txt")).exists());
+
+        // Moving, and back again.
+        let (done, result) = paste(&[file.clone()], &to, true);
+        result.unwrap();
+        assert!(!file.exists() && to.join("a.txt").exists());
+        done[0].run().unwrap();
+        assert!(file.exists() && !to.join("a.txt").exists());
+
+        // Never into itself, and nothing is replaced.
+        assert!(paste(&[from.clone()], &from.join("sub"), false).1.is_err());
+        assert!(paste(&[from.clone()], &to, true).1.is_err());
+        assert!(from.join("sub/a.txt").exists());
+
+        // Out of the trash.
+        let can = folder.join("Trash");
+        let trashed = trash(&file, &can).unwrap();
+        Undo::Trashed(file.clone(), trashed).run().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a");
+        assert_eq!(fs::read_dir(can.join("info")).unwrap().count(), 0);
+        assert_eq!(
+            unescaped(&escaped(Path::new("/a b/%ž"))),
+            Path::new("/a b/%ž")
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 
