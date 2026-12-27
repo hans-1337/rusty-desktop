@@ -15,7 +15,6 @@ anyhow = "1.0"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols", rev = "c0cff4d" }
-freedesktop-icons = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 memmap2 = "0.9"
 resvg = { version = "0.51", default-features = false }

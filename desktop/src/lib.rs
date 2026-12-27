@@ -27,6 +27,7 @@ pub mod clipboard;
 pub mod config;
 pub mod cosmic;
 pub mod files;
+mod icon_theme;
 pub mod icons;
 pub mod lang;
 pub mod live;

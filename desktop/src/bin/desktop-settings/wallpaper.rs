@@ -41,7 +41,7 @@ const PREVIEW: (u32, u32) = (152, 95);
 const MOST_PREVIEWS: usize = 40;
 
 /// Looks for wallpapers in the usual folders, in the background.
-pub fn load_previews(sender: &Sender<Loaded>) {
+fn load_previews(sender: &Sender<Loaded>) {
     let sender = sender.clone();
     thread::spawn(move || {
         let mut files = Vec::new();
@@ -273,6 +273,10 @@ impl Settings {
             look.wallpaper_fit = fits[fit.unwrap_or(0)];
         }
 
+        if !self.previews_asked {
+            self.previews_asked = true;
+            load_previews(&self.sender);
+        }
         let place = rows.open(ui);
         rows.y += 6.0;
         for index in 0..=self.previews.len() {

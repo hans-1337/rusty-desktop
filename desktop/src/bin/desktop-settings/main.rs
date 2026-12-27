@@ -172,6 +172,7 @@ fn main() -> Result<()> {
         lists: Lists::default(),
         sender: lists,
         previews: Vec::new(),
+        previews_asked: false,
         scenes: Scenes::default(),
         apps: Vec::new(),
         app_texts: HashMap::new(),
@@ -187,7 +188,6 @@ fn main() -> Result<()> {
         let _ = sender.send(Loaded::languages());
         let _ = sender.send(Loaded::Apps(programs::all()));
     });
-    wallpaper::load_previews(&settings.sender);
 
     WaylandSource::new(connection, queue)
         .insert(events.handle())
@@ -305,6 +305,8 @@ pub struct Settings {
     texts: Texts,
     /// Pictures that can be the wallpaper.
     previews: Vec<Preview>,
+    /// They take a while, so only when they are needed.
+    previews_asked: bool,
     scenes: Scenes,
     apps: Vec<App>,
     /// What is typed on pages of other apps, by the field.
