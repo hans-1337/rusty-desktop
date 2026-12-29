@@ -7,6 +7,8 @@ replaced by another program.
 ![A live wallpaper, widgets and rexplorer](docs/apps.png)
 ![Dark mode with the Start menu](docs/dark.png)
 ![Light mode with the taskbar on the left side](docs/light-left.png)
+![Settings: the look of the lock screen](docs/lock-screen.png)
+![Settings: arranging the Start menu](docs/start-menu.png)
 
 > **This is an early version.** It is developed on Arch Linux and hasn't been used on many computers
 > yet. Keep your current desktop installed until you know that this one
@@ -16,13 +18,17 @@ replaced by another program.
 
 - **Taskbar** on any side of the screen. Drag its items to where you want them. It can float, hide,
   or be only as long as needed.
-- **Start menu** with search, pinned apps, a grid or a list. Right-click an app to pin it to the
-  taskbar or to put it on the desktop. The logo on the Start button can be that of your Linux, the
-  squares, or any picture.
+- **Start menu** in three styles: Heritage with two columns, Mosaic with tiles, Horizon with a grid.
+  Drag its parts to where you want them and save the result as your own style. Right-click an app to
+  pin it to the taskbar or to put it on the desktop. The logo on the Start button can be that of your
+  Linux, the squares, or any picture.
+- **Animations** for windows, menus and the lock screen: fade, zoom, slide, bounce or none, as fast as
+  you like
 - **Files and folders on the desktop**. Drag them around or into a folder, copy, paste, rename and
   delete them with the usual keys. What is deleted goes to the trash.
 - **Widgets** on the desktop: clock, calendar, processor with memory and disk, battery. And **live
-  wallpapers** that move, drawn by the desktop itself, or your own video (with `ffmpeg`).
+  wallpapers** that move, some with a clock in them, drawn by the desktop itself, or your own video
+  (with `ffmpeg`). On battery, they stand still if you want.
 - **Pop-ups** when the volume, brightness, keyboard light or microphone changes, with sounds that you can
   choose, also your own
 - **Screenshots** like on Windows: a part, a window or the whole screen, with a delay, to the clipboard or
@@ -32,7 +38,10 @@ replaced by another program.
 - **Status icons**: volume and microphone, Wi-Fi, Bluetooth, keyboard layout, battery and performance,
   background apps such as Steam or Discord
 - **Lock and sleep** after some time, with other times on battery. The lock screen is
-  [Rusty Lock](https://github.com/hans-1337/rusty-lock), which can also be your login screen.
+  [Rusty Lock](https://github.com/hans-1337/rusty-lock), which can also be your login screen. Settings
+  has a page for its look, from nearly empty to full of widgets.
+- **Two batteries**, as in some ThinkPads: changes over to the other one before the first is empty. See
+  below.
 - **Touchscreen**: tap, scroll and drag with a finger. A long press is a right-click.
 - **Laptop or not**: battery, touchpad and similar things only show up where they exist
 - **Notifications** with buttons, a list, do not disturb, and rules for each app
@@ -148,7 +157,43 @@ lock = 5
 sleep = 15
 ```
 
+The Start menu. A style is only a list of parts and a few numbers. To get a style as it was, click it in
+Settings, or keep only `style` and `pinned` in this section:
+
+```toml
+[start]
+style = "mosaic"                # or "heritage", "horizon", or the name of your own
+side = ["space", "user", "documents", "settings", "power"]
+middle = ["apps", "pinned"]
+```
+
+Animations. `speed` is in percent:
+
+```toml
+[animations]
+on = true
+speed = 100
+windows = "zoom"                # or "fade", "slide", "bounce", "none"
+menus = "slide"
+lock = "fade"
+```
+
 To suggest one more program in Settings, add a line to [`modules.rs`](desktop/src/modules.rs).
+
+## Two batteries
+
+Some laptops turn off when one battery is empty, although the other one is full. If yours has two and
+its driver can choose between them, `install.sh` starts a small service, `rusty-battery`, that changes
+over at 20 %. If that doesn't work on your laptop, it shuts the computer down properly at 3 %.
+
+Try it once, without the cable and with both batteries above 15 %: **Settings → Battery and performance →
+Try it**. There, you can also change when it changes over.
+
+## Saved passwords
+
+Apps such as browsers keep your sign-ins in a password store. The desktop starts the one that is
+installed, for example KWallet or GNOME Keyring. If there is none, apps may sign you out after every
+restart, so `install.sh` offers to install GNOME Keyring, which is small.
 
 ## Shortcuts
 

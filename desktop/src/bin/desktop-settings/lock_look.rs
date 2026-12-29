@@ -101,16 +101,17 @@ fn picture(style: Option<usize>, scale: f32) -> Option<Pixmap> {
 
 impl LockPictures {
     pub fn loaded(&mut self, new: LockPicture) {
-        self.busy = false;
         match new.style {
             Some(style) => {
                 self.styles[style] = new.picture;
                 // The last one, so all of them are up to date.
                 if style + 1 == STYLES.len() {
                     self.styles_key = new.key;
+                    self.busy = false;
                 }
             }
             None => {
+                self.busy = false;
                 self.current = new.picture;
                 self.current_key = new.key;
             }

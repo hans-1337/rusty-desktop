@@ -590,7 +590,7 @@ fn draw_part(ui: &mut Ui, part: Part, area: Rect, selected: bool, response: Resp
     }
     ui.highlight(area, radius, response);
     let (x, y) = area.middle();
-    if part == Part::Space {
+    if part == Part::Space && area.w < 60.0 {
         return ui.icon(part.icon(), (x, y), 16.0, ui.theme.text_dim);
     }
     ui.icon(part.icon(), (area.x + 18.0, y), 16.0, ui.theme.text);

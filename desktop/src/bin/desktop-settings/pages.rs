@@ -857,7 +857,7 @@ mod tests {
             .collect();
         let different: std::collections::HashSet<_> = pages.iter().collect();
         assert_eq!(different.len(), pages.len());
-        assert_eq!(pages.len(), 21);
+        assert_eq!(pages.len(), 23);
     }
 
     #[test]
