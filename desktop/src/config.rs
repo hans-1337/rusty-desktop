@@ -4,17 +4,25 @@
 //! also be edited by hand: the taskbar follows every change right away.
 
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
+use crate::{live, theme};
+
+pub use crate::start_look::{
+    Layout, Part, StartLook, StartPlace, StartStyle, StartZone, TileSize, place_tiles,
+};
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub language: Language,
     pub look: Look,
+    pub animations: Animations,
     pub taskbar: Taskbar,
     pub start: Start,
     pub desktop_icons: DesktopIcons,
@@ -29,6 +37,55 @@ pub struct Config {
     pub screenshot: Screenshot,
     pub idle: Idle,
     pub modules: Modules,
+}
+
+/// How windows and menus appear. The window manager does the work.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Animations {
+    pub on: bool,
+    /// In percent: 200 is twice as fast.
+    pub speed: u32,
+    pub windows: AnimationStyle,
+    /// The Start menu, and everything else that the taskbar opens.
+    pub menus: AnimationStyle,
+    pub lock: AnimationStyle,
+    pub minimize: bool,
+    pub move_windows: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationStyle {
+    None,
+    Fade,
+    Zoom,
+    Slide,
+    Bounce,
+}
+
+impl AnimationStyle {
+    pub const ALL: [AnimationStyle; 5] = [
+        AnimationStyle::None,
+        AnimationStyle::Fade,
+        AnimationStyle::Zoom,
+        AnimationStyle::Slide,
+        AnimationStyle::Bounce,
+    ];
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        Animations {
+            on: true,
+            speed: 100,
+            windows: AnimationStyle::Zoom,
+            menus: AnimationStyle::Slide,
+            lock: AnimationStyle::Fade,
+            minimize: true,
+            move_windows: true,
+        }
+    }
 }
 
 /// Pictures of the screen. They always go to the clipboard.
@@ -286,15 +343,29 @@ pub struct Look {
     /// "live:aurora" (see `live.rs`), or empty for a color gradient.
     pub wallpaper: String,
     pub wallpaper_fit: Fit,
-    /// How many pictures a moving wallpaper shows in a second.
+    /// The most pictures that a moving wallpaper shows in a second. The slow
+    /// ones take fewer.
     pub live_fps: u32,
-    /// It stands still while the computer runs on battery.
-    pub live_pause_on_battery: bool,
+    pub live_on_battery: OnBattery,
     pub font: String,
     pub icon_theme: String,
     /// How round corners are, in pixels.
     pub corners: f32,
 }
+
+/// What a moving wallpaper does while the computer runs on battery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnBattery {
+    /// One picture a minute, so that a clock in it is right.
+    #[default]
+    Still,
+    /// At most `SLOW_FPS` pictures in a second.
+    Slower,
+    Same,
+}
+
+pub const SLOW_FPS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -540,25 +611,29 @@ impl Taskbar {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Start {
-    pub layout: Layout,
-    pub columns: u32,
-    pub rows: u32,
-    pub icon_size: f32,
-    pub labels: bool,
-    pub search: bool,
-    /// Show every app right away instead of the pinned ones.
-    pub all_apps: bool,
-    pub user: bool,
-    pub power: bool,
+    /// The name of the style that was chosen. It may have been changed since then.
+    pub style: String,
+    #[serde(flatten)]
+    pub look: StartLook,
     pub pinned: Vec<String>,
+    /// Of pinned apps, if they aren't medium.
+    pub tile_sizes: BTreeMap<String, TileSize>,
+    /// The user's own.
+    pub styles: Vec<StartStyle>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Layout {
-    #[default]
-    Grid,
-    List,
+impl Start {
+    /// How the chosen style looks without any changes.
+    pub fn original(&self) -> Option<StartLook> {
+        let own = self.styles.iter().find(|style| style.name == self.style);
+        let ready = StartLook::ready_made().into_iter();
+        own.map(|style| style.look.clone()).or_else(|| {
+            ready
+                .filter(|(name, ..)| *name == self.style)
+                .map(|(.., look)| look)
+                .next()
+        })
+    }
 }
 
 /// The files and folders on the desktop.
@@ -840,7 +915,7 @@ impl Default for Look {
             wallpaper: String::new(),
             wallpaper_fit: Fit::Fill,
             live_fps: 30,
-            live_pause_on_battery: true,
+            live_on_battery: OnBattery::Still,
             font: "Noto Sans".into(),
             icon_theme: "breeze-dark".into(),
             corners: 8.0,
@@ -888,15 +963,10 @@ impl Default for Taskbar {
 impl Default for Start {
     fn default() -> Self {
         Start {
-            layout: Layout::Grid,
-            columns: 6,
-            rows: 3,
-            icon_size: 32.0,
-            labels: true,
-            search: true,
-            all_apps: false,
-            user: true,
-            power: true,
+            style: "horizon".into(),
+            look: StartLook::default(),
+            tile_sizes: BTreeMap::new(),
+            styles: Vec::new(),
             pinned: [
                 "rexplorer",
                 "rex",
@@ -934,6 +1004,27 @@ impl Default for Keyboard {
             repeat_delay: 600,
             repeat_rate: 25,
             num_lock: false,
+        }
+    }
+}
+
+impl Config {
+    /// How the wallpaper looks, if it moves.
+    pub fn live(&self, on_battery: bool) -> live::Options {
+        const ACCENT: theme::Color = [0x4c, 0xc2, 0xff, 0xff];
+        let look = &self.look;
+        let slower = on_battery && look.live_on_battery == OnBattery::Slower;
+        let fps = look.live_fps.clamp(5, 60);
+        live::Options {
+            wallpaper: look.wallpaper.clone(),
+            dark: look.dark,
+            accent: theme::parse(&look.accent).unwrap_or(ACCENT),
+            font: look.font.clone(),
+            hours24: self.clock.hours_24,
+            fps: if slower { fps.min(SLOW_FPS) } else { fps },
+            fit: look.wallpaper_fit,
+            blur: 0.0,
+            dim: 0.0,
         }
     }
 }
@@ -1088,6 +1179,30 @@ mod tests {
         config.look.wallpaper = "/a \"b\".png".into();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn styles_of_the_start_menu() {
+        let mut start = Start::default();
+        assert_eq!(start.original(), Some(start.look.clone()));
+        for (name, _, look) in StartLook::ready_made() {
+            start.style = name.into();
+            assert_eq!(start.original(), Some(look));
+        }
+        start.look.corners = Some(3.0);
+        start.styles.push(StartStyle {
+            name: "Mine".into(),
+            look: start.look.clone(),
+        });
+        start.tile_sizes.insert("rex".into(), TileSize::Wide);
+        let text = toml::to_string_pretty(&start).unwrap();
+        assert_eq!(toml::from_str::<Start>(&text).unwrap(), start);
+        // From before there were styles.
+        let old = "layout = \"list\"\ncolumns = 6\nicon_size = 24.0\nsearch = true";
+        let start: Start = toml::from_str(old).unwrap();
+        assert_eq!(start.look.layout, Layout::List);
+        assert_eq!(start.look.icon_size, 24.0);
+        assert_eq!(start.look.bottom, StartLook::default().bottom);
     }
 
     #[test]

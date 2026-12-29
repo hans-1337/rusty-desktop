@@ -12,6 +12,7 @@ use desktop::{
     lang::t,
     panels::{self, Place},
     system::{audio::Which, tray},
+    theme::with_opacity,
     ui::{Align, SMALL, TEXT, Ui},
 };
 use tiny_skia::Pixmap;
@@ -98,8 +99,14 @@ impl Taskbar {
             Side::Beside(middle) => (middle - height / 2.0).min(space - height).max(0.0).round(),
         };
         let panel = Rect::new(0.0, y, width, height);
-        let corners = ui.theme.corners;
-        ui.fill(panel, corners, ui.theme.background);
+        let mut corners = ui.theme.corners;
+        let mut background = ui.theme.background;
+        if *popup == Popup::Start {
+            let look = &self.config.start.look;
+            corners = look.corners.unwrap_or(corners).clamp(0.0, 32.0);
+            background = with_opacity(background, look.opacity.max(0.3));
+        }
+        ui.fill(panel, corners, background);
         let end = match popup {
             Popup::Start => self.draw_start(ui, panel),
             Popup::Calendar => self.draw_calendar(ui, panel),

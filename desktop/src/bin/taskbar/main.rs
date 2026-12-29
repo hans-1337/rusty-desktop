@@ -61,7 +61,7 @@ use desktop::{
     apps::{self, App},
     canvas::{Fonts, Rect},
     clipboard::Clipboard,
-    config::{self, Config, Edge, Item, Visibility, Zone},
+    config::{self, Config, Edge, Item, StartPlace, Visibility, Zone},
     cosmic, handle_clipboard,
     icons::Icons,
     lang, live,
@@ -174,6 +174,7 @@ fn main() -> Result<()> {
         screencopy: ScreencopyState::new(&globals, &qh),
         workspaces: WorkspaceState::new(&registry, &qh),
         shots: Screenshots::default(),
+        low_batteries: Vec::new(),
         clipboard: Clipboard::new(&globals, &qh),
         pool: SlotPool::new(4096, &shm)?,
         shm,
@@ -309,6 +310,8 @@ pub struct Taskbar {
     screencopy: ScreencopyState,
     workspaces: WorkspaceState,
     shots: Screenshots,
+    /// Those that the user was warned about.
+    low_batteries: Vec<usize>,
     clipboard: Clipboard,
     windows: ToplevelInfoState,
     window_manager: ToplevelManagerState,
@@ -840,6 +843,7 @@ impl Taskbar {
             window.view.needs_draw = true;
         }
         self.tick_widgets();
+        self.tick_moving();
         let step = if self.config.clock.seconds { 1 } else { 60 };
         // CANCEL_ON_SET: also wake up when the clock jumps, because someone
         // changed it or the computer was asleep.
@@ -877,7 +881,9 @@ impl Taskbar {
         self.status.apply(event);
         if battery {
             self.update_idle();
+            self.update_wallpapers();
             self.update_moving();
+            self.watch_batteries();
             if self.status.cells.len() != batteries {
                 self.resize_battery_widgets();
             }
@@ -1140,7 +1146,8 @@ impl Taskbar {
         });
     }
 
-    fn update_wallpapers(&mut self) {
+    pub fn update_wallpapers(&mut self) {
+        let on_battery = self.on_battery();
         for index in 0..self.wallpapers.len() {
             let look = &self.config.look;
             let wallpaper = &mut self.wallpapers[index];
@@ -1150,8 +1157,8 @@ impl Taskbar {
             let source = match look.wallpaper.as_str() {
                 "" => format!("{} {}", look.dark, look.accent),
                 name if live::is_live(name) => {
-                    let colors = format!("{} {}", look.dark, look.accent);
-                    format!("{colors} {:?} {} {name}", look.wallpaper_fit, look.live_fps)
+                    let options = self.config.live(on_battery);
+                    format!("{options:?} {name}")
                 }
                 file => format!("{:?} {file}", look.wallpaper_fit),
             };
@@ -1256,9 +1263,9 @@ impl Taskbar {
         };
         let start = self.config.taskbar.find(Item::Start);
         let middle = match kind {
-            Popup::Start => match start.map(|(zone, _)| zone) {
-                Some(Zone::Left) => 0.0,
-                Some(Zone::Right) => long,
+            Popup::Start => match (self.config.start.look.place, start.map(|(zone, _)| zone)) {
+                (StartPlace::Left, _) | (StartPlace::Button, Some(Zone::Left)) => 0.0,
+                (StartPlace::Right, _) | (StartPlace::Button, Some(Zone::Right)) => long,
                 _ => long / 2.0,
             },
             _ if edge.is_side() => area.middle().1,
@@ -1284,7 +1291,7 @@ impl Taskbar {
             position.set_offset(offset as i32, 0);
         } else {
             width = width.min(bar_width);
-            height = (screen_height - bar_height - 2.0 * POPUP_GAP).clamp(100.0, 800.0);
+            height = (screen_height - bar_height - 2.0 * POPUP_GAP).clamp(100.0, 1000.0);
             let space = (bar_width - width).max(0.0);
             let gap = POPUP_GAP.min(space / 2.0);
             let x = (middle - width / 2.0).clamp(gap, space - gap);
@@ -1308,7 +1315,7 @@ impl Taskbar {
 
         self.status.error = None;
         match &kind {
-            Popup::Start => self.start = StartMenu::open(self.config.start.all_apps),
+            Popup::Start => self.start = StartMenu::open(&self.config.start.look),
             Popup::Network => {
                 self.network = NetworkState::default();
                 self.system.read_network(true);

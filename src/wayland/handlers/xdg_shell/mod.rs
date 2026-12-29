@@ -88,6 +88,10 @@ impl XdgShellHandler for State {
         }
     }
 
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.animate_closing(surface.wl_surface());
+    }
+
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let seat = Seat::from_resource(&seat).unwrap();
         let kind = PopupKind::Xdg(surface);
@@ -351,6 +355,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.animate_closing(surface.wl_surface());
         for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface.wl_surface()) {
             if let smithay::desktop::PopupKind::Xdg(ref xdg_popup) = popup {
                 xdg_popup.send_popup_done();

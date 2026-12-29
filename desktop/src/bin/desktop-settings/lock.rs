@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The page about locking the screen, turning it off, and sleep. Below that are
-//! the settings of Rusty Lock, which has its own file for them.
+//! The page about locking the screen, turning it off, and sleep. How the lock
+//! screen looks is in `lock_look.rs`.
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, process::Command};
 
+use crate::{Settings, pages::Page, rows::Rows};
 use desktop::{
-    config::{Waits, config_home, write},
+    config::Waits,
     lang::{is_czech, t},
     modules::{Module, RUSTY_LOCK, in_terminal, installed},
     system::power::is_laptop,
     ui::{Kind, Ui},
 };
-use toml::{Table, Value};
-
-use crate::{Settings, rows::Rows};
 
 const MINUTES: [u32; 12] = [0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120];
 
@@ -123,105 +121,16 @@ impl Settings {
             None => {}
         }
         if ours {
-            self.rusty_lock(ui, rows);
+            let text = t("How it looks", "Jak vypadá");
+            if rows.button(ui, text, "", t("Change…", "Změnit…")) {
+                self.page = Page::LockScreen;
+            }
+            self.login_screen(ui, rows);
         }
     }
 
-    /// The most important settings of Rusty Lock. The rest is in its file.
-    fn rusty_lock(&mut self, ui: &mut Ui, rows: &mut Rows) {
-        let mut file = LockFile::load();
-
-        rows.title(ui, t("Look", "Vzhled"));
-        let themes = ["auto", "dark", "light"];
-        let mut chosen = file.position("look", "theme", &themes);
-        let labels = [
-            t("Like the desktop", "Jako prostředí"),
-            t("Dark", "Tmavý"),
-            t("Light", "Světlý"),
-        ];
-        if rows.choices(ui, t("Colors", "Barvy"), "", &labels, &mut chosen) {
-            file.set("look", "theme", themes[chosen]);
-        }
-        let positions = ["center", "left", "right"];
-        let mut chosen = file.position("look", "position", &positions);
-        let labels = [
-            t("Middle", "Uprostřed"),
-            t("Left", "Vlevo"),
-            t("Right", "Vpravo"),
-        ];
-        if rows.choices(ui, t("Position", "Umístění"), "", &labels, &mut chosen) {
-            file.set("look", "position", positions[chosen]);
-        }
-        for (section, name, label, usual, range, step) in [
-            (
-                "clock",
-                "size",
-                t("Clock size", "Velikost hodin"),
-                112.0,
-                (40.0, 240.0),
-                4.0,
-            ),
-            (
-                "background",
-                "blur",
-                t("Blur", "Rozmazání"),
-                24.0,
-                (0.0, 80.0),
-                2.0,
-            ),
-            (
-                "background",
-                "dim",
-                t(
-                    "Darken or lighten the picture",
-                    "Ztmavit nebo zesvětlit obrázek",
-                ),
-                0.45,
-                (0.0, 0.9),
-                0.05,
-            ),
-        ] {
-            let old = file.number(section, name, usual);
-            let mut value = old;
-            rows.slider(ui, label, range, step, &mut value);
-            if value != old {
-                // Without the tail of digits that a short number gets.
-                let value = (value as f64 * 100.0).round() / 100.0;
-                file.set(section, name, value);
-            }
-        }
-        for (section, name, label, usual) in [
-            ("clock", "hours24", t("24 hours", "24 hodin"), true),
-            ("clock", "seconds", t("Seconds", "Sekundy"), false),
-            ("date", "show", t("Date", "Datum"), true),
-            ("show", "battery", t("Battery", "Baterie"), true),
-            (
-                "show",
-                "power",
-                t("Sleep, restart, shut down", "Spánek, restart, vypnutí"),
-                true,
-            ),
-        ] {
-            if name == "battery" && !is_laptop() {
-                continue;
-            }
-            let mut on = file.is_on(section, name, usual);
-            if rows.switch(ui, label, "", &mut on) {
-                file.set(section, name, on);
-            }
-        }
-        rows.text(
-            ui,
-            &format!(
-                "{} {}",
-                t(
-                    "Even more can be changed in",
-                    "Ještě víc jde změnit v souboru"
-                ),
-                LockFile::path().display()
-            ),
-        );
-
+    /// The login screen can look the same.
+    fn login_screen(&mut self, ui: &mut Ui, rows: &mut Rows) {
         if !installed("rusty-lock-login") {
             return;
         }
@@ -271,64 +180,10 @@ fn login_screen(action: &str) {
     start(&command[0], &arguments);
 }
 
-fn start(program: &str, arguments: &[&str]) {
+pub fn start(program: &str, arguments: &[&str]) {
     match Command::new(program).args(arguments).spawn() {
         // Somebody has to notice when it ends.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(err) => eprintln!("Couldn't start {program}: {err}"),
-    }
-}
-
-/// Changes single settings and leaves the others as they are.
-struct LockFile(Option<Table>);
-
-impl LockFile {
-    fn path() -> PathBuf {
-        config_home().join("rusty-lock/config.toml")
-    }
-
-    fn load() -> Self {
-        LockFile(match fs::read_to_string(Self::path()) {
-            // With a mistake in it, better don't touch it.
-            Ok(text) => text.parse().ok(),
-            Err(_) => Some(Table::new()),
-        })
-    }
-
-    fn get(&self, section: &str, name: &str) -> Option<&Value> {
-        self.0.as_ref()?.get(section)?.get(name)
-    }
-
-    fn position(&self, section: &str, name: &str, choices: &[&str]) -> usize {
-        let value = self.get(section, name).and_then(Value::as_str);
-        let position = choices.iter().position(|choice| Some(*choice) == value);
-        position.unwrap_or(0)
-    }
-
-    fn number(&self, section: &str, name: &str, usual: f32) -> f32 {
-        match self.get(section, name) {
-            Some(Value::Float(number)) => *number as f32,
-            Some(Value::Integer(number)) => *number as f32,
-            _ => usual,
-        }
-    }
-
-    fn is_on(&self, section: &str, name: &str, usual: bool) -> bool {
-        self.get(section, name)
-            .and_then(Value::as_bool)
-            .unwrap_or(usual)
-    }
-
-    fn set(&mut self, section: &str, name: &str, value: impl Into<Value>) {
-        let Some(table) = &mut self.0 else {
-            return eprintln!("{} has a mistake", Self::path().display());
-        };
-        let section = table.entry(section).or_insert_with(|| Table::new().into());
-        if let Value::Table(section) = section {
-            section.insert(name.into(), value.into());
-        }
-        if let Err(err) = write(&Self::path(), &table.to_string()) {
-            eprintln!("Couldn't save the lock screen's settings: {err}");
-        }
     }
 }

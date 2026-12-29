@@ -44,7 +44,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         let name = file_name(&path);
         let is_folder = path.is_dir();
         let app = match path.extension().is_some_and(|end| end == "desktop") {
@@ -80,18 +80,21 @@ pub fn file_name(path: &Path) -> String {
     name.to_string_lossy().into()
 }
 
-/// Where the files of the desktop are. The user can choose that, but it isn't
-/// called the same in every language anyway.
+/// Where the files of the desktop are.
 pub fn desktop_folder() -> PathBuf {
-    let home = env::home_dir().unwrap_or_default();
-    let text = fs::read_to_string(config_home().join("user-dirs.dirs")).unwrap_or_default();
-    chosen_folder(&text, &home, "DESKTOP").unwrap_or_else(|| home.join("Desktop"))
+    user_folder("DESKTOP", "Desktop")
 }
 
 pub fn pictures_folder() -> PathBuf {
+    user_folder("PICTURES", "Pictures")
+}
+
+/// The user can choose these folders, but they aren't called the same in every
+/// language anyway.
+pub fn user_folder(kind: &str, usual_name: &str) -> PathBuf {
     let home = env::home_dir().unwrap_or_default();
     let text = fs::read_to_string(config_home().join("user-dirs.dirs")).unwrap_or_default();
-    chosen_folder(&text, &home, "PICTURES").unwrap_or_else(|| home.join("Pictures"))
+    chosen_folder(&text, &home, kind).unwrap_or_else(|| home.join(usual_name))
 }
 
 fn chosen_folder(text: &str, home: &Path, kind: &str) -> Option<PathBuf> {
@@ -547,13 +550,17 @@ pub fn arrange(names: &[String], places: &Places, (columns, rows): Place) -> Vec
         .collect()
 }
 
-/// Not a part of the settings: nobody wants to edit that by hand.
-fn places_file() -> PathBuf {
-    let folder = env::var_os("XDG_STATE_HOME")
+/// For what isn't a setting: nobody wants to edit that by hand.
+pub fn state_folder() -> PathBuf {
+    env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
-        .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(".local/state"));
-    folder.join("desktop/icons.json")
+        .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(".local/state"))
+        .join("desktop")
+}
+
+fn places_file() -> PathBuf {
+    state_folder().join("icons.json")
 }
 
 pub fn load_places() -> Places {

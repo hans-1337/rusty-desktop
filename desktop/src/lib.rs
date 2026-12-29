@@ -10,7 +10,10 @@
 //! - `icons.rs`: app icons and the small line icons
 //! - `ui.rs`: buttons, switches, sliders and so on
 //! - `live.rs`: wallpapers that move
+//! - `start_look.rs`: the styles of the Start menu
+//! - `recent.rs`: files and apps that were used last
 //! - `sounds.rs`: short sounds, for example for the volume
+//! - `batteries.rs`: when to use which of two batteries, for `rusty-battery`
 //! - `panels.rs`: sound, Wi-Fi and battery, for the taskbar and for Settings
 //! - `app_settings.rs`: pages of other apps in the Settings app
 //! - `apps.rs`: finds installed apps and starts them
@@ -22,6 +25,7 @@
 
 pub mod app_settings;
 pub mod apps;
+pub mod batteries;
 pub mod canvas;
 pub mod clipboard;
 pub mod config;
@@ -34,7 +38,9 @@ pub mod live;
 pub mod menus;
 pub mod modules;
 pub mod panels;
+pub mod recent;
 pub mod sounds;
+pub mod start_look;
 pub mod system;
 pub mod theme;
 pub mod touch;

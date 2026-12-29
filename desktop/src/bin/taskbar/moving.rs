@@ -8,7 +8,10 @@
 
 use std::time::{Duration, Instant};
 
-use desktop::live::{Frame, Player, is_live};
+use desktop::{
+    config::OnBattery,
+    live::{Frame, Player, is_live},
+};
 use smithay_client_toolkit::{
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -24,6 +27,10 @@ use smithay_client_toolkit::{
 
 use crate::{Taskbar, Wallpaper};
 
+/// While it stands still, a second picture follows after this long, because the
+/// stars of one wallpaper fly to a new place when the minute is over.
+const SETTLED: Duration = Duration::from_secs(3);
+
 /// What a wallpaper needs to move.
 pub struct Moving {
     /// An older one may still send a picture.
@@ -36,6 +43,8 @@ pub struct Moving {
     next: Option<Frame>,
     pub waiting: bool,
     last: Instant,
+    /// The least time between two pictures.
+    pause: Duration,
     /// It stands still, because the computer runs on battery.
     paused: bool,
 }
@@ -81,6 +90,8 @@ impl Taskbar {
     /// Starts or stops the movement on one screen. Tells whether it moves.
     pub fn move_wallpaper(&mut self, index: usize) -> bool {
         let look = &self.config.look;
+        let options = self.config.live(self.on_battery());
+        let pause = Duration::from_secs(1) / options.fps();
         let wallpaper = &mut self.wallpapers[index];
         // The old one ends first: its viewport would be in the way.
         wallpaper.moving = None;
@@ -101,7 +112,7 @@ impl Taskbar {
         self.moving_count += 1;
         let id = self.moving_count;
         let frames = self.frames.clone();
-        let player = Player::start(look, width, height, move |frame| {
+        let player = Player::start(options, width, height, move |frame| {
             frames.send((id, frame)).is_ok()
         });
         player.ask(Vec::new());
@@ -116,6 +127,7 @@ impl Taskbar {
             next: None,
             waiting: false,
             last: Instant::now(),
+            pause,
             paused: false,
         });
         true
@@ -133,9 +145,7 @@ impl Taskbar {
             return;
         };
         moving.next = Some(frame);
-        let fps = self.config.look.live_fps.clamp(5, 60);
-        let due = moving.last + Duration::from_secs(1) / fps;
-        let wait = due.saturating_duration_since(Instant::now());
+        let wait = moving.pause.saturating_sub(moving.last.elapsed());
         let layer = wallpaper.layer.clone();
         let added = self
             .events
@@ -149,27 +159,60 @@ impl Taskbar {
     }
 
     pub fn show_moving(&mut self, surface: &WlSurface) {
-        let still = self.config.look.live_pause_on_battery && self.on_battery();
+        let still = self.stands_still();
         let wallpaper =
             (self.wallpapers.iter_mut()).find(|wallpaper| wallpaper.layer.wl_surface() == surface);
         if let Some(moving) = wallpaper.and_then(|wallpaper| wallpaper.moving.as_mut())
             // Its time may not have come yet, if the screen was faster.
-            && moving.last.elapsed() + Duration::from_millis(2)
-                >= Duration::from_secs(1) / self.config.look.live_fps.clamp(5, 60)
+            && moving.last.elapsed() + Duration::from_millis(2) >= moving.pause
         {
+            let stopped = still && !moving.paused;
             moving.paused = still;
             moving.show(&self.qh, surface);
+            if stopped {
+                self.settle();
+            }
         }
     }
 
-    fn on_battery(&self) -> bool {
+    /// The minute is over. Those that stand still may have a clock in them.
+    pub fn tick_moving(&mut self) {
+        let paused = |wallpaper: &Wallpaper| wallpaper.moving.as_ref().is_some_and(|it| it.paused);
+        if !self.wallpapers.iter().any(paused) {
+            return;
+        }
+        self.ask_paused();
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        let timer = Timer::from_duration(SETTLED);
+        let _ = self.events.insert_source(timer, |_, _, taskbar| {
+            taskbar.ask_paused();
+            TimeoutAction::Drop
+        });
+    }
+
+    fn ask_paused(&mut self) {
+        for moving in (self.wallpapers.iter()).filter_map(|it| it.moving.as_ref()) {
+            if moving.paused && moving.next.is_none() {
+                moving.player.ask(Vec::new());
+            }
+        }
+    }
+
+    fn stands_still(&self) -> bool {
+        self.config.look.live_on_battery == OnBattery::Still && self.on_battery()
+    }
+
+    pub fn on_battery(&self) -> bool {
         let battery = self.status.battery.as_ref();
         battery.is_some_and(|battery| !battery.is_plugged_in())
     }
 
     /// The cable was plugged in or out, or the setting changed.
     pub fn update_moving(&mut self) {
-        let still = self.config.look.live_pause_on_battery && self.on_battery();
+        let still = self.stands_still();
         for moving in (self.wallpapers.iter_mut()).filter_map(|it| it.moving.as_mut()) {
             if moving.paused && !still {
                 moving.paused = false;

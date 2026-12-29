@@ -173,6 +173,11 @@ fn login(name: &str, password: &str) -> String {
 }
 
 fn root(script: &str, arguments: &[&str], input: &str) -> Result<(), String> {
+    as_administrator(script, arguments, input)
+}
+
+/// Runs a shell script as root. The computer asks for the password.
+pub fn as_administrator(script: &str, arguments: &[&str], input: &str) -> Result<(), String> {
     let mut child = Command::new("pkexec")
         .args(["/bin/sh", "-c", script, "sh"])
         .args(arguments)

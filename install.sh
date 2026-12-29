@@ -21,10 +21,18 @@ files=(
     "$target/share/icons/hicolor/scalable/apps/desktop-settings.svg"
     "$DESTDIR/usr/share/xdg-desktop-portal/rusty-desktop-portals.conf"
     "$sessions/rusty-desktop.desktop"
+    "$target/lib/systemd/system/rusty-battery.service"
+    "$target/lib/systemd/system/rusty-battery-sleep.service"
 )
 folders=("$target/lib/rusty-desktop" "$target/share/rusty-desktop")
 
+services=(rusty-battery.service rusty-battery-sleep.service)
+
 if [ "$1" = --uninstall ]; then
+    if [ -z "$DESTDIR" ] && [ -e "${files[5]}" ]; then
+        # This also lets the computer choose the battery by itself again.
+        $sudo systemctl disable --now "${services[@]}" || true
+    fi
     $sudo rm -f "${files[@]}"
     $sudo rm -rf "${folders[@]}"
     echo "Removed. Your settings are still in ~/.config/desktop."
@@ -46,6 +54,7 @@ data=$target/share/rusty-desktop/cosmic
 put 755 target/release/cosmic-comp "$parts/cosmic-comp"
 put 755 desktop/target/release/taskbar "$parts/taskbar"
 put 755 desktop/target/release/desktop-settings "$parts/desktop-settings"
+put 755 desktop/target/release/rusty-battery "$parts/rusty-battery"
 put 644 data/keybindings.ron "$data/com.system76.CosmicSettings.Shortcuts/v1/defaults"
 put 644 data/system_actions.ron "$data/com.system76.CosmicSettings.Shortcuts/v1/system_actions"
 put 644 data/tiling-exceptions.ron \
@@ -59,6 +68,38 @@ entry=$(mktemp)
 trap 'rm -f "$entry"' EXIT
 sed "s|@PREFIX@|$prefix|" session/rusty-desktop.desktop >"$entry"
 put 644 "$entry" "${files[4]}"
+for index in 0 1; do
+    sed "s|@PREFIX@|$prefix|" "session/${services[index]}" >"$entry"
+    put 644 "$entry" "${files[5 + index]}"
+done
+
+# Laptops with two batteries: changes over before one of them is empty. Only
+# where the hardware lets us choose the battery, ThinkPads do.
+shopt -s nullglob
+batteries=(/sys/class/power_supply/BAT*/charge_behaviour)
+if [ -z "$DESTDIR" ] && [ ${#batteries[@]} -ge 2 ] &&
+    ! grep -L force-discharge "${batteries[@]}" | grep -q .; then
+    echo "This computer has two batteries. Turning on the safe switch between them."
+    $sudo systemctl daemon-reload
+    $sudo systemctl enable "${services[@]}"
+    $sudo systemctl restart rusty-battery.service
+fi
+
+# Programs keep passwords and sign-ins in a password store. KDE's and GNOME's
+# both work, one of them has to be there.
+stores=(/usr/share/dbus-1/services /usr/local/share/dbus-1/services)
+if [ -z "$DESTDIR" ] && ! grep -rqs "^Name=org.freedesktop.secrets" "${stores[@]}"; then
+    echo "There is no password store, so many programs will forget that you signed in."
+    if command -v pacman >/dev/null && [ -t 0 ]; then
+        read -rp "Install gnome-keyring (small, without the rest of GNOME)? [Y/n] " answer
+        case $answer in
+            [nN]*) ;;
+            *) sudo pacman -S --needed gnome-keyring || echo "That didn't work, please try it later." ;;
+        esac
+    else
+        echo "Please install the package gnome-keyring."
+    fi
+fi
 echo "Done. Log out and choose \"Rusty Desktop\" on the login screen,"
 echo "or try it in a window first: $prefix/bin/rusty-desktop"
 echo "If the login screen doesn't list it, restart the computer once."

@@ -5,7 +5,8 @@ use crate::wayland::handlers::xdg_activation::ActivationContext;
 use crate::{
     backend::render::{BackdropShader, element::AsGlowRenderer},
     shell::{
-        ANIMATION_DURATION, OverviewMode, SeatMoveGrabState,
+        OverviewMode, SeatMoveGrabState, animation,
+        closing::ClosingElement,
         layout::{
             floating::{FloatingLayout, TiledCorners},
             tiling::TilingLayout,
@@ -53,7 +54,7 @@ use smithay::{
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wayland_backend::server::ClientId;
 
@@ -71,8 +72,6 @@ use super::{
     grabs::ResizeEdge,
     layout::tiling::{Data, NodeDesc},
 };
-
-const FULLSCREEN_ANIMATION_DURATION: Duration = Duration::from_millis(200);
 
 // For stable workspace id, generate random 24-bit integer, as a hex string
 // Must be compared with existing workspaces work uniqueness.
@@ -551,7 +550,7 @@ impl Workspace {
         for f in self.fullscreen_surfaces.iter_mut() {
             if let Some(start) = f.start_at.as_ref() {
                 let duration_since = Instant::now().duration_since(*start);
-                if duration_since > FULLSCREEN_ANIMATION_DURATION {
+                if duration_since > animation::moving() {
                     f.start_at.take();
                     self.dirty.store(true, Ordering::SeqCst);
                 }
@@ -560,7 +559,7 @@ impl Workspace {
 
         self.fullscreen_surfaces.retain(|f| {
             if let Some(end) = f.ended_at
-                && Instant::now().duration_since(end) >= FULLSCREEN_ANIMATION_DURATION
+                && Instant::now().duration_since(end) >= animation::moving()
             {
                 self.dirty.store(true, Ordering::SeqCst);
                 return false;
@@ -1057,15 +1056,15 @@ impl Workspace {
                 f.previous_geometry = Some(to);
                 f.ended_at = Some(
                     Instant::now()
-                        - (FULLSCREEN_ANIMATION_DURATION
+                        - (animation::moving()
                             - f.start_at
                                 .take()
                                 .map(|earlier| {
                                     Instant::now()
                                         .duration_since(earlier)
-                                        .min(FULLSCREEN_ANIMATION_DURATION)
+                                        .min(animation::moving())
                                 })
-                                .unwrap_or(FULLSCREEN_ANIMATION_DURATION)),
+                                .unwrap_or(animation::moving())),
                 );
             }
 
@@ -1339,16 +1338,16 @@ impl Workspace {
 
         surface.ended_at = Some(
             Instant::now()
-                - (FULLSCREEN_ANIMATION_DURATION
+                - (animation::moving()
                     - surface
                         .start_at
                         .take()
                         .map(|earlier| {
                             Instant::now()
                                 .duration_since(earlier)
-                                .min(FULLSCREEN_ANIMATION_DURATION)
+                                .min(animation::moving())
                         })
-                        .unwrap_or(FULLSCREEN_ANIMATION_DURATION)),
+                        .unwrap_or(animation::moving())),
         );
 
         Some((
@@ -1657,7 +1656,7 @@ impl Workspace {
                 let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                     (Some(started), _) => {
                         let duration = Instant::now().duration_since(started).as_secs_f64()
-                            / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                            / animation::moving().as_secs_f64();
                         (
                             ease(
                                 EaseInOutCubic,
@@ -1671,7 +1670,7 @@ impl Workspace {
                     }
                     (_, Some(ended)) => {
                         let duration = Instant::now().duration_since(ended).as_secs_f64()
-                            / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                            / animation::moving().as_secs_f64();
                         (
                             ease(
                                 EaseInOutCubic,
@@ -1698,7 +1697,7 @@ impl Workspace {
                 };
 
                 // Only rescale geometry when animating
-                let animation_rescale = |elem| {
+                let animation_rescale = |elem: CosmicWindowRenderElement<R>| {
                     if fullscreen.is_animating() {
                         RescaleRenderElement::from_element(elem, render_loc, scale).into()
                     } else {
@@ -1755,14 +1754,14 @@ impl Workspace {
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, started) => {
                     (1.0 - (Instant::now().duration_since(*started).as_millis()
-                        / ANIMATION_DURATION.as_millis()) as f32)
+                        / animation::moving().as_millis()) as f32)
                         .max(0.0)
                         * 0.4
                         + 0.6
                 }
                 OverviewMode::Ended(_, ended) => {
                     ((Instant::now().duration_since(*ended).as_millis()
-                        / ANIMATION_DURATION.as_millis()) as f32)
+                        / animation::moving().as_millis()) as f32)
                         * 0.4
                         + 0.6
                 }
@@ -1886,7 +1885,7 @@ impl Workspace {
             let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                 (Some(started), _) => {
                     let duration = Instant::now().duration_since(started).as_secs_f64()
-                        / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                        / animation::moving().as_secs_f64();
                     (
                         ease(
                             EaseInOutCubic,
@@ -1900,7 +1899,7 @@ impl Workspace {
                 }
                 (_, Some(ended)) => {
                     let duration = Instant::now().duration_since(ended).as_secs_f64()
-                        / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                        / animation::moving().as_secs_f64();
                     (
                         ease(
                             EaseInOutCubic,
@@ -1946,14 +1945,14 @@ impl Workspace {
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, started) => {
                     (1.0 - (Instant::now().duration_since(*started).as_millis()
-                        / ANIMATION_DURATION.as_millis()) as f32)
+                        / animation::moving().as_millis()) as f32)
                         .max(0.0)
                         * 0.4
                         + 0.6
                 }
                 OverviewMode::Ended(_, ended) => {
                     ((Instant::now().duration_since(*ended).as_millis()
-                        / ANIMATION_DURATION.as_millis()) as f32)
+                        / animation::moving().as_millis()) as f32)
                         * 0.4
                         + 0.6
                 }
@@ -2001,6 +2000,7 @@ where
     FullscreenPopup(CosmicWindowRenderElement<R>),
     Window(CosmicMappedRenderElement<R>),
     Backdrop(TextureRenderElement<GlesTexture>),
+    Closing(ClosingElement<R>),
 }
 
 impl<R> Element for WorkspaceRenderElement<R>
@@ -2015,6 +2015,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.id(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.id(),
             WorkspaceRenderElement::Window(elem) => elem.id(),
+            WorkspaceRenderElement::Closing(elem) => elem.id(),
             WorkspaceRenderElement::Backdrop(elem) => elem.id(),
         }
     }
@@ -2026,6 +2027,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.current_commit(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.current_commit(),
             WorkspaceRenderElement::Window(elem) => elem.current_commit(),
+            WorkspaceRenderElement::Closing(elem) => elem.current_commit(),
             WorkspaceRenderElement::Backdrop(elem) => elem.current_commit(),
         }
     }
@@ -2037,6 +2039,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.src(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.src(),
             WorkspaceRenderElement::Window(elem) => elem.src(),
+            WorkspaceRenderElement::Closing(elem) => elem.src(),
             WorkspaceRenderElement::Backdrop(elem) => elem.src(),
         }
     }
@@ -2048,6 +2051,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.geometry(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Window(elem) => elem.geometry(scale),
+            WorkspaceRenderElement::Closing(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.geometry(scale),
         }
     }
@@ -2059,6 +2063,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.location(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.location(scale),
             WorkspaceRenderElement::Window(elem) => elem.location(scale),
+            WorkspaceRenderElement::Closing(elem) => elem.location(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.location(scale),
         }
     }
@@ -2070,6 +2075,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.transform(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.transform(),
             WorkspaceRenderElement::Window(elem) => elem.transform(),
+            WorkspaceRenderElement::Closing(elem) => elem.transform(),
             WorkspaceRenderElement::Backdrop(elem) => elem.transform(),
         }
     }
@@ -2085,6 +2091,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Window(elem) => elem.damage_since(scale, commit),
+            WorkspaceRenderElement::Closing(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Backdrop(elem) => elem.damage_since(scale, commit),
         }
     }
@@ -2096,6 +2103,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Window(elem) => elem.opaque_regions(scale),
+            WorkspaceRenderElement::Closing(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.opaque_regions(scale),
         }
     }
@@ -2107,6 +2115,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.alpha(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.alpha(),
             WorkspaceRenderElement::Window(elem) => elem.alpha(),
+            WorkspaceRenderElement::Closing(elem) => elem.alpha(),
             WorkspaceRenderElement::Backdrop(elem) => elem.alpha(),
         }
     }
@@ -2118,6 +2127,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.kind(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.kind(),
             WorkspaceRenderElement::Window(elem) => elem.kind(),
+            WorkspaceRenderElement::Closing(elem) => elem.kind(),
             WorkspaceRenderElement::Backdrop(elem) => elem.kind(),
         }
     }
@@ -2129,6 +2139,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Window(elem) => elem.is_framebuffer_effect(),
+            WorkspaceRenderElement::Closing(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Backdrop(elem) => elem.is_framebuffer_effect(),
         }
     }
@@ -2164,6 +2175,9 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
             }
+            WorkspaceRenderElement::Closing(elem) => {
+                elem.draw(frame, src, dst, damage, opaque_regions, cache)
+            }
             WorkspaceRenderElement::Backdrop(elem) => RenderElement::<GlowRenderer>::draw(
                 elem,
                 R::glow_frame_mut(frame),
@@ -2187,6 +2201,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Window(elem) => elem.underlying_storage(renderer),
+            WorkspaceRenderElement::Closing(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Backdrop(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
             }
@@ -2216,6 +2231,9 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
+            WorkspaceRenderElement::Closing(elem) => {
+                elem.capture_framebuffer(frame, src, dst, cache)
+            }
             WorkspaceRenderElement::Backdrop(elem) => {
                 RenderElement::<GlowRenderer>::capture_framebuffer(
                     elem,
@@ -2227,6 +2245,16 @@ where
                 .map_err(R::from_gles_error)
             }
         }
+    }
+}
+
+impl<R> From<ClosingElement<R>> for WorkspaceRenderElement<R>
+where
+    R: AsGlowRenderer,
+    R::TextureId: Send + 'static,
+{
+    fn from(elem: ClosingElement<R>) -> Self {
+        WorkspaceRenderElement::Closing(elem)
     }
 }
 

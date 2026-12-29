@@ -13,9 +13,8 @@ use smithay::{
 use crate::{
     backend::render::ElementFilter,
     shell::{
-        SeatExt, Shell, Workspace, WorkspaceDelta,
-        focus::target::KeyboardFocusTarget,
-        layout::{floating::FloatingLayout, tiling::ANIMATION_DURATION},
+        SeatExt, SessionLock, Shell, Workspace, WorkspaceDelta, animation,
+        focus::target::KeyboardFocusTarget, layout::floating::FloatingLayout,
     },
     utils::{
         geometry::*,
@@ -63,9 +62,42 @@ pub fn render_input_order<R: Default + 'static>(
     element_filter: ElementFilter,
     callback: impl FnMut(Stage) -> ControlFlow<Result<R, OutputNoMode>, ()>,
 ) -> Result<R, OutputNoMode> {
-    match render_input_order_internal(shell, output, previous, current, element_filter, callback) {
+    let lock = shell.session_lock.as_ref();
+    match render_input_order_internal(
+        shell,
+        output,
+        previous,
+        current,
+        element_filter,
+        lock,
+        callback,
+    ) {
         ControlFlow::Break(result) => result,
         ControlFlow::Continue(_) => Ok(R::default()),
+    }
+}
+
+/// What is behind the lock screen. Only to be drawn while it is moving in, and
+/// never for the input.
+pub fn order_behind_lock(
+    shell: &Shell,
+    output: &Output,
+    previous: Option<(WorkspaceHandle, usize, WorkspaceDelta)>,
+    current: (WorkspaceHandle, usize),
+    element_filter: ElementFilter,
+    callback: impl FnMut(Stage) -> ControlFlow<Result<(), OutputNoMode>, ()>,
+) -> Result<(), OutputNoMode> {
+    match render_input_order_internal(
+        shell,
+        output,
+        previous,
+        current,
+        element_filter,
+        None,
+        callback,
+    ) {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(_) => Ok(()),
     }
 }
 
@@ -75,6 +107,7 @@ fn render_input_order_internal<R: 'static>(
     previous: Option<(WorkspaceHandle, usize, WorkspaceDelta)>,
     current: (WorkspaceHandle, usize),
     element_filter: ElementFilter,
+    lock: Option<&SessionLock>,
     mut callback: impl FnMut(Stage) -> ControlFlow<Result<R, OutputNoMode>, ()>,
 ) -> ControlFlow<Result<R, OutputNoMode>, ()> {
     // NOTE: Keep in sync with other surface iteration functions
@@ -88,7 +121,7 @@ fn render_input_order_internal<R: 'static>(
     }
 
     // Session Lock
-    if let Some(session_lock) = &shell.session_lock {
+    if let Some(session_lock) = lock {
         for (layer, popup, location) in layer_popups(output, Layer::Overlay, element_filter) {
             if !layer_show_on_lock(layer.wl_surface()) {
                 continue;
@@ -248,7 +281,7 @@ fn render_input_order_internal<R: 'static>(
                         0.0,
                         1.0,
                         Instant::now().duration_since(*st).as_millis() as f32
-                            / ANIMATION_DURATION.as_millis() as f32,
+                            / animation::moving().as_millis() as f32,
                     ),
                 ),
                 WorkspaceDelta::Gesture {

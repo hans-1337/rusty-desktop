@@ -388,9 +388,18 @@ impl<'a> Ui<'a> {
     /// Like `touch`, for something that can be carried around.
     pub fn drag(&mut self, name: impl Hash, area: Rect) -> Drag {
         let id = id(name);
+        self.memory.movable.push((id, false));
+        self.drag_id(id, area)
+    }
+
+    /// The same for something in a list that a finger should scroll instead.
+    pub fn drag_with_mouse(&mut self, name: impl Hash, area: Rect) -> Drag {
+        self.drag_id(id(name), area)
+    }
+
+    fn drag_id(&mut self, id: u64, area: Rect) -> Drag {
         let mut response = self.touch_id(id, area);
         let held = self.memory.held == Some((id, Button::Left));
-        self.memory.movable.push((id, false));
         let mut drag = Drag::default();
         if let Some((x, y)) = self.memory.mouse.filter(|_| held) {
             let (from_x, from_y) = self.memory.pressed_at;
@@ -820,7 +829,7 @@ impl<'a> Ui<'a> {
         // Show the end of a text that is too long, that's where one types.
         let mut start = shown.as_str();
         let mut hidden = 0;
-        while self.text_width(start, style) > place.w {
+        while !start.is_empty() && self.text_width(start, style) > place.w {
             let mut chars = start.chars();
             chars.next();
             start = chars.as_str();

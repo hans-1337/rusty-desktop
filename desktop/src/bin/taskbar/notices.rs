@@ -6,7 +6,10 @@
 //! A new one is on the screen for some seconds. Then it stays in the list until
 //! the user closes it, or the app takes it back.
 
-use std::time::{Duration, Instant};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Local};
 use cosmic_client_toolkit::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as WindowState;
@@ -14,10 +17,13 @@ use desktop::{
     canvas::Rect,
     config::{Config, Corner, Edge, NotifyingApp, Show, Visibility},
     files,
-    lang::t,
+    lang::{self, t},
     modules::Module,
     panels::BAD,
-    system::notifications::{self, Message, Notice, Reason, Stays},
+    system::{
+        notifications::{self, Message, Notice, Reason, Stays},
+        power::Cell,
+    },
     ui::{Align, Kind, SMALL, TEXT, Ui},
 };
 use smithay_client_toolkit::{
@@ -215,6 +221,18 @@ impl Notices {
     }
 }
 
+/// Batteries that are used until they are almost empty, although there is a
+/// fuller one.
+fn low_batteries(cells: &[Cell]) -> Vec<usize> {
+    let low = |cell: &Cell| cell.discharging && cell.level < 0.09;
+    let better = |cell: &Cell| cells.iter().any(|other| other.level > cell.level + 0.05);
+    let cells = cells.iter().enumerate();
+    cells
+        .filter(|(_, cell)| low(cell) && better(cell))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 impl Taskbar {
     pub fn notice_message(&mut self, message: Message) {
         match message {
@@ -229,6 +247,31 @@ impl Taskbar {
             Message::Ours => self.notices.taken = false,
         }
         self.notices_changed();
+    }
+
+    /// With two batteries, one can be empty while both together look fine. Some
+    /// computers turn off then.
+    pub fn watch_batteries(&mut self) {
+        let cells = &self.status.cells;
+        let low = low_batteries(cells);
+        let new = low.iter().find(|index| !self.low_batteries.contains(index));
+        if let Some(index) = new {
+            let title = t("Please plug in the computer", "Zapojte prosím počítač");
+            let level = (cells[*index].level * 100.0).round();
+            let text = match lang::is_czech() {
+                true => format!(
+                    "Baterie {} má jen {level} % a počítač nepřepnul na druhou.",
+                    index + 1
+                ),
+                false => format!(
+                    "Battery {} is at {level} %, and the computer didn't change to the other one.",
+                    index + 1
+                ),
+            };
+            // It arrives like that of any other program.
+            thread::spawn(move || notifications::send_urgent(title, &text));
+        }
+        self.low_batteries = low;
     }
 
     fn new_notice(&mut self, notice: Notice) {

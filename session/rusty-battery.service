@@ -1,0 +1,17 @@
+[Unit]
+Description=Change to the other battery before the first one is empty
+
+[Service]
+ExecStart=@PREFIX@/lib/rusty-desktop/rusty-battery
+# Without this program, the computer decides by itself again.
+ExecStopPost=@PREFIX@/lib/rusty-desktop/rusty-battery release
+Restart=always
+RestartSec=5
+Nice=10
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target

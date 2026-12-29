@@ -34,7 +34,9 @@ else
     source /etc/profile
     export XDG_SESSION_TYPE=wayland
 fi
-export XDG_CURRENT_DESKTOP=rusty-desktop
+# Programs like Chrome only save sign-ins on desktops that they know. We come from
+# COSMIC, so it is our second name.
+export XDG_CURRENT_DESKTOP=rusty-desktop:COSMIC
 # The keyboard shortcuts run "taskbar ...".
 export PATH=$parts:$PATH
 # Default shortcuts and window rules, separate from those of COSMIC.

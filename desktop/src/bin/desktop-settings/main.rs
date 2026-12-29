@@ -5,7 +5,7 @@
 //! - `rows.rs`: rows of settings, with a text and a control
 //! - `pages.rs`: the list of pages, and what is on the simple ones
 //! - `apps.rs`: pages of other apps, such as our terminal
-//! - `look.rs`, `wallpaper.rs`, `widgets.rs`, `feedback.rs`, `taskbar.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
+//! - `look.rs`, `wallpaper.rs`, `widgets.rs`, `feedback.rs`, `taskbar.rs`, `start.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
 //! - this file: the window
 //!
 //! Every change is saved right away to ~/.config/desktop/settings.toml. The
@@ -17,13 +17,17 @@ mod devices;
 mod displays;
 mod feedback;
 mod lock;
+mod lock_look;
 mod look;
 mod modules;
+mod motion;
 mod notifications;
 mod pages;
 mod rows;
 mod screenshot;
+mod start;
 mod taskbar;
+mod two_batteries;
 mod users;
 mod wallpaper;
 mod widgets;
@@ -98,8 +102,11 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 
+use crate::lock_look::{LockPicture, LockPictures};
 use crate::wallpaper::{Preview, Scenes};
-use crate::{devices::Device, displays::Displays, pages::Page, users::Users};
+use crate::{
+    devices::Device, displays::Displays, pages::Page, two_batteries::TwoBatteries, users::Users,
+};
 
 const SIZE: (u32, u32) = (1000, 700);
 const SMALLEST: (u32, u32) = (640, 420);
@@ -166,6 +173,8 @@ fn main() -> Result<()> {
         users: Users::default(),
         about: None,
         selected_item: None,
+        selected_part: None,
+        batteries: TwoBatteries::load(),
         own_command: None,
         own_logo: false,
         qh: qh.clone(),
@@ -174,6 +183,7 @@ fn main() -> Result<()> {
         previews: Vec::new(),
         previews_asked: false,
         scenes: Scenes::default(),
+        lock_pictures: LockPictures::default(),
         apps: Vec::new(),
         app_texts: HashMap::new(),
     };
@@ -203,6 +213,9 @@ fn main() -> Result<()> {
                 if let Some(worked) = done {
                     if settings.page == Page::Users {
                         settings.users.refresh(worked);
+                    }
+                    if settings.page == Page::Power {
+                        settings.batteries.done(worked);
                     }
                     // It may have changed the clock or the language.
                     settings.read_system();
@@ -295,6 +308,9 @@ pub struct Settings {
     about: Option<About>,
     /// The item of the taskbar that was clicked on the page "Taskbar".
     selected_item: Option<Spot>,
+    /// The same in the editor of the Start menu.
+    selected_part: Option<(desktop::config::StartZone, usize)>,
+    batteries: TwoBatteries,
     /// The module that gets a command typed in by hand.
     own_command: Option<Module>,
     /// The path of a logo gets typed in.
@@ -308,6 +324,7 @@ pub struct Settings {
     /// They take a while, so only when they are needed.
     previews_asked: bool,
     scenes: Scenes,
+    lock_pictures: LockPictures,
     apps: Vec<App>,
     /// What is typed on pages of other apps, by the field.
     app_texts: HashMap<u64, String>,
@@ -332,11 +349,14 @@ pub enum Loaded {
     Apps(Vec<App>),
     Preview(Preview),
     About(About),
+    Lock(LockPicture),
 }
 
 /// What is in the text fields.
 pub struct Texts {
     pub wallpaper: String,
+    /// The same for the lock screen.
+    pub lock_picture: String,
     pub accent: String,
     pub font: String,
     pub icon_theme: String,
@@ -353,12 +373,15 @@ pub struct Texts {
     pub logo: String,
     pub menu_name: String,
     pub menu_command: String,
+    /// The name of a new style for the Start menu.
+    pub style: String,
 }
 
 impl Texts {
     fn new(config: &Config) -> Self {
         Texts {
             wallpaper: config.look.wallpaper.clone(),
+            lock_picture: String::new(),
             accent: config.look.accent.clone(),
             font: config.look.font.clone(),
             icon_theme: config.look.icon_theme.clone(),
@@ -375,6 +398,7 @@ impl Texts {
             },
             menu_name: String::new(),
             menu_command: String::new(),
+            style: String::new(),
         }
     }
 }
@@ -400,6 +424,7 @@ impl Settings {
             Loaded::Apps(apps) => self.apps = apps,
             Loaded::Preview(preview) => self.previews.push(preview),
             Loaded::About(about) => self.about = Some(about),
+            Loaded::Lock(picture) => self.lock_pictures.loaded(picture),
         }
     }
 
@@ -425,6 +450,7 @@ impl Settings {
         }
         self.page = page;
         self.selected_item = None;
+        self.selected_part = None;
         self.status.error = None;
         self.texts.search.clear();
         self.texts.layout.clear();

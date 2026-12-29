@@ -6,9 +6,8 @@ use chrono::Local;
 use desktop::{
     app_settings::Kind,
     canvas::Rect,
-    config::{Config, Language, Layout},
+    config::{Config, Language},
     lang::t,
-    modules::Module,
     panels,
     system::{audio::Which, locale, power::is_laptop},
     ui::{Align, TEXT, Ui},
@@ -26,6 +25,7 @@ pub enum Page {
     Bluetooth,
     #[default]
     Look,
+    Animations,
     Wallpaper,
     Widgets,
     Taskbar,
@@ -39,6 +39,7 @@ pub enum Page {
     Feedback,
     Power,
     Lock,
+    LockScreen,
     Keyboard,
     Time,
     Users,
@@ -57,6 +58,7 @@ impl Page {
             return Page::App(app, page.parse().unwrap_or(0));
         }
         match name {
+            "animations" => Page::Animations,
             "wallpaper" => Page::Wallpaper,
             "widgets" => Page::Widgets,
             "feedback" => Page::Feedback,
@@ -72,6 +74,7 @@ impl Page {
             "sound" => Page::Sound,
             "power" => Page::Power,
             "lock" | "sleep" => Page::Lock,
+            "lockscreen" => Page::LockScreen,
             "keyboard" | "language" => Page::Keyboard,
             "time" => Page::Time,
             "users" => Page::Users,
@@ -86,6 +89,7 @@ impl Page {
             Page::Network => ("wifi-2", "Wi-Fi"),
             Page::Bluetooth => ("bluetooth", "Bluetooth"),
             Page::Look => ("palette", t("Colors and style", "Barvy a styl")),
+            Page::Animations => ("motion", t("Animations", "Animace")),
             Page::Wallpaper => ("picture", t("Wallpaper", "Tapeta")),
             Page::Widgets => ("widgets", t("Widgets", "Widgety")),
             Page::Taskbar => ("taskbar", t("Taskbar", "Hlavní panel")),
@@ -99,7 +103,8 @@ impl Page {
             Page::Feedback => ("popup", t("Pop-ups and sounds", "Okénka a zvuky")),
             Page::Power if !is_laptop() => ("bolt", t("Performance", "Výkon")),
             Page::Power => ("battery", t("Battery and performance", "Baterie a výkon")),
-            Page::Lock => ("lock", t("Lock and sleep", "Zámek a spánek")),
+            Page::LockScreen => ("lock", t("Lock screen", "Zamykací obrazovka")),
+            Page::Lock => ("sleep", t("Lock and sleep", "Zámek a spánek")),
             Page::Keyboard => ("keyboard", t("Language and keyboard", "Jazyk a klávesnice")),
             Page::Time => ("clock", t("Date and time", "Datum a čas")),
             Page::Users => ("users", t("Users", "Uživatelé")),
@@ -131,6 +136,14 @@ impl Page {
                 ("Font", "Písmo"),
                 ("Round corners", "Zaoblené rohy"),
                 ("Icon theme", "Motiv ikon"),
+            ],
+            Page::Animations => &[
+                ("Opening and closing windows", "Otevírání a zavírání oken"),
+                (
+                    "Transition of the lock screen",
+                    "Přechod zamykací obrazovky",
+                ),
+                ("Effects", "Efekty"),
             ],
             Page::Wallpaper => &[
                 ("Background picture", "Obrázek na pozadí"),
@@ -166,7 +179,9 @@ impl Page {
                 ("Battery percentage", "Procenta baterie"),
             ],
             Page::Start => &[
-                ("Start menu layout", "Rozložení nabídky Start"),
+                ("Start menu style", "Styl nabídky Start"),
+                ("Arrange the Start menu", "Uspořádat nabídku Start"),
+                ("Tiles in the Start menu", "Dlaždice v nabídce Start"),
                 ("Pinned apps in Start", "Připnuté aplikace ve Startu"),
                 ("Logo on the Start button", "Logo na tlačítku Start"),
             ],
@@ -209,6 +224,10 @@ impl Page {
             Page::Power => &[
                 ("Battery health", "Zdraví baterie"),
                 ("Charge limit", "Limit nabíjení"),
+                (
+                    "Change over to the second battery",
+                    "Přepnutí na druhou baterii",
+                ),
                 ("Performance", "Výkon"),
                 ("Screen brightness", "Jas obrazovky"),
                 ("Power saver", "Úspora energie"),
@@ -217,8 +236,13 @@ impl Page {
                 ("Lock the screen after some time", "Zamknout po nějaké době"),
                 ("Sleep after some time", "Uspat po nějaké době"),
                 ("Turn off the screen", "Vypnout obrazovku"),
-                ("Lock screen", "Zamykací obrazovka"),
                 ("Login screen", "Přihlašovací obrazovka"),
+            ],
+            Page::LockScreen => &[
+                ("Lock screen background", "Pozadí zamykací obrazovky"),
+                ("Password field", "Pole pro heslo"),
+                ("Lock screen widgets", "Widgety zamykací obrazovky"),
+                ("Lock screen clock", "Hodiny zamykací obrazovky"),
             ],
             Page::Keyboard => &[
                 ("Language", "Jazyk"),
@@ -280,7 +304,13 @@ pub fn categories() -> Vec<Category> {
         (
             "palette",
             t("Appearance", "Vzhled"),
-            &[Page::Look, Page::Wallpaper, Page::Widgets],
+            &[
+                Page::Look,
+                Page::Wallpaper,
+                Page::Widgets,
+                Page::LockScreen,
+                Page::Animations,
+            ],
         ),
         (
             "taskbar",
@@ -444,6 +474,7 @@ impl Settings {
         let mut rows = Rows::new(self.page, x, width, y);
         match self.page {
             Page::Look => self.look_page(ui, &mut rows),
+            Page::Animations => self.animations_page(ui, &mut rows),
             Page::Taskbar => self.taskbar_page(ui, &mut rows),
             Page::Start => self.start_page(ui, &mut rows),
             Page::DesktopMenu => self.desktop_menu_page(ui, &mut rows),
@@ -474,8 +505,10 @@ impl Settings {
                     panels::power(ui, place, y, status, system)
                 });
                 rows.message(ui, &self.status);
+                self.two_batteries(ui, &mut rows);
             }
             Page::Lock => self.lock_page(ui, &mut rows),
+            Page::LockScreen => self.lock_screen_page(ui, &mut rows),
             Page::Bluetooth => {
                 rows.message(ui, &self.status);
                 if self.status.question.is_some() {
@@ -537,56 +570,6 @@ impl Settings {
         if let Some(id) = rows.search(ui, &mut self.texts.search, hint, &more) {
             pinned.push(id);
         }
-    }
-
-    fn start_page(&mut self, ui: &mut Ui, rows: &mut Rows) {
-        if self.is_replaced(ui, rows, Module::Start) {
-            return;
-        }
-        let start = &mut self.config.start;
-        let mut list = (start.layout == Layout::List) as usize;
-        let labels = [t("Grid", "Mřížka"), t("List", "Seznam")];
-        let text = t("Layout", "Rozložení");
-        if rows.choices(ui, text, "", &labels, &mut list) {
-            start.layout = if list == 1 {
-                Layout::List
-            } else {
-                Layout::Grid
-            };
-        }
-        let mut number = |rows: &mut Rows, text, range, value: &mut u32| {
-            let mut position = *value as f32;
-            rows.slider(ui, text, range, 1.0, &mut position);
-            *value = position as u32;
-        };
-        if start.layout == Layout::Grid {
-            let text = t("Columns", "Sloupce");
-            number(rows, text, (3.0, 10.0), &mut start.columns);
-        }
-        number(rows, t("Rows", "Řádky"), (1.0, 8.0), &mut start.rows);
-        let text = t("Icon size", "Velikost ikon");
-        rows.slider(ui, text, (16.0, 64.0), 4.0, &mut start.icon_size);
-        if start.layout == Layout::Grid {
-            rows.switch(ui, t("App names", "Názvy aplikací"), "", &mut start.labels);
-        }
-        rows.switch(
-            ui,
-            t("Search field", "Vyhledávací pole"),
-            "",
-            &mut start.search,
-        );
-        let text = t("Start with all apps", "Začít všemi aplikacemi");
-        let help = t("Instead of the pinned ones", "Místo připnutých");
-        rows.switch(ui, text, help, &mut start.all_apps);
-        rows.switch(ui, t("User name", "Jméno uživatele"), "", &mut start.user);
-        let text = t("Power button", "Tlačítko napájení");
-        rows.switch(ui, text, "", &mut start.power);
-
-        rows.title(ui, t("Start button", "Tlačítko Start"));
-        self.logo_rows(ui, rows);
-
-        rows.title(ui, t("Pinned apps", "Připnuté aplikace"));
-        self.pinned_apps(ui, rows, |config| &mut config.start.pinned);
     }
 
     fn keyboard_page(&mut self, ui: &mut Ui, rows: &mut Rows) {

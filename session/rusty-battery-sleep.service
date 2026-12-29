@@ -1,0 +1,10 @@
+[Unit]
+Description=Use the fullest battery while sleeping
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/lib/rusty-desktop/rusty-battery sleep
+
+[Install]
+WantedBy=sleep.target

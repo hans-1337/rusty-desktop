@@ -885,6 +885,11 @@ impl XwmHandler for State {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if !window.is_override_redirect()
+            && let Some(surface) = window.wl_surface()
+        {
+            self.animate_closing_window(&surface);
+        }
         let mut shell = self.common.shell.write();
         if window.is_override_redirect() {
             shell.override_redirect_windows.retain(|or| or != &window);

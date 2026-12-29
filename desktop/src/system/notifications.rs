@@ -186,8 +186,21 @@ impl System {
 
 /// Shows a notification from us, no matter which program receives them.
 pub fn send(title: &str, text: &str) -> zbus::Result<()> {
+    // 1: normal, 2: urgent
+    send_as(1, title, text)
+}
+
+/// It stays until someone has seen it.
+pub fn send_urgent(title: &str, text: &str) -> zbus::Result<()> {
+    send_as(2, title, text)
+}
+
+fn send_as(urgency: u8, title: &str, text: &str) -> zbus::Result<()> {
     let actions: [&str; 0] = [];
-    let hints = HashMap::from([("desktop-entry", Value::from(apps::SETTINGS_ID))]);
+    let hints = HashMap::from([
+        ("desktop-entry", Value::from(apps::SETTINGS_ID)),
+        ("urgency", Value::from(urgency)),
+    ]);
     let name = t("Settings", "Nastavení");
     let body = (name, 0u32, "", title, text, &actions[..], hints, -1i32);
     let bus = Connection::session()?;

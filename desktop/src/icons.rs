@@ -131,6 +131,16 @@ fn drawing(name: &str) -> &'static str {
              <rect x='1' y='8.5' width='6.5' height='6.5' rx='1'/>\
              <rect x='8.5' y='8.5' width='6.5' height='6.5' rx='1'/></g>"
         }
+        "home" => "<path d='M2.2 7.6 8 2.5l5.8 5.1M3.8 6.4v7h8.4v-7M6.6 13.4V9.6h2.8v3.8'/>",
+        "download" => "<path d='M8 2v7.6M4.8 6.6 8 9.8l3.2-3.2M2.6 13.4h10.8'/>",
+        "music" => {
+            "<circle cx='4.6' cy='12' r='1.9'/><circle cx='11.4' cy='10.6' r='1.9'/>\
+             <path d='M6.5 12V3.6l6.8-1.4v8.4'/>"
+        }
+        "video" => {
+            "<rect x='1.6' y='3.6' width='12.8' height='8.8' rx='1.5'/>\
+             <path d='M6.8 6v4l3.2-2z'/>"
+        }
         "terminal" => {
             "<rect x='1.8' y='2.8' width='12.4' height='10.4' rx='1.5'/><path d='M4.4 6l2.2 2-2.2 2M8.2 10.4h3'/>"
         }
@@ -263,6 +273,9 @@ fn drawing(name: &str) -> &'static str {
         }
         "palette" => {
             "<path d='M8 1.9a6.1 6.1 0 1 0 0 12.2c1.4 0 1.7-1 1.2-1.9-.6-1.1.1-2 1.3-2h1.7c1.2 0 1.9-.8 1.9-2.2A6.1 6.1 0 0 0 8 1.9z'/><path d='M4.9 8.2v.1M6.6 5.2v.1M9.9 5.1v.1'/>"
+        }
+        "motion" => {
+            "<rect x='6.2' y='4' width='8' height='8' rx='1.6'/><path d='M1.4 5.6h2.6M2.4 8h1.6M1.4 10.4h2.6'/>"
         }
         "bolt" => "<path d='M9.2 1.8 3.8 9h3.6l-.8 5.2L12.2 7H8.5z'/>",
         "lock" => {

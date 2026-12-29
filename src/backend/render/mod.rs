@@ -28,11 +28,10 @@ use crate::{
     config::ScreenFilter,
     shell::{
         CosmicMappedRenderElement, OutputId, OverviewMode, SeatExt, Trigger, WorkspaceDelta,
-        WorkspaceRenderElement,
+        WorkspaceRenderElement, animation, closing,
         element::CosmicMappedKey,
-        focus::{FocusTarget, Stage, render_input_order, target::WindowGroup},
+        focus::{FocusTarget, Stage, order_behind_lock, render_input_order, target::WindowGroup},
         grabs::{SeatMenuGrabState, SeatMoveGrabState},
-        layout::tiling::ANIMATION_DURATION,
         zoom::ZoomState,
     },
     utils::{prelude::*, quirks::workspace_overview_is_open},
@@ -75,7 +74,7 @@ use smithay::{
             sync::SyncPoint,
         },
     },
-    desktop::utils::bbox_from_surface_tree,
+    desktop::{layer_map_for_output, utils::bbox_from_surface_tree},
     input::Seat,
     output::{Output, OutputModeSource, OutputNoMode},
     utils::{
@@ -818,22 +817,41 @@ where
         })
         .unwrap_or_else(|| ((0., 0.).into(), 1.));
 
-    let crop_to_output = |element: WorkspaceRenderElement<R>| {
+    let focal_point = focal_point.as_logical();
+    let crop_scaled = |element: WorkspaceRenderElement<R>, origin: Point<f64, Logical>, size| {
         CropRenderElement::from_element(
             RescaleRenderElement::from_element(
                 element,
-                focal_point
-                    .as_logical()
-                    .to_physical(output.current_scale().fractional_scale())
-                    .to_i32_round(),
-                zoom_scale,
+                origin.to_physical(scale).to_i32_round(),
+                size,
             ),
             scale,
             Rectangle::from_size(output_size),
         )
     };
+    let crop_to_output = |element| crop_scaled(element, focal_point, zoom_scale);
+    // For something that grows while it appears. Not together with the magnifier.
+    let crop_growing = |element, origin, size| match zoom_scale == 1.0 {
+        true => crop_scaled(element, origin, size),
+        false => crop_to_output(element),
+    };
 
-    render_input_order::<()>(&shell, output, previous, current, element_filter, |stage| {
+    // What was closed a moment ago is above everything else, except for windows.
+    let locked = shell.session_lock.is_some();
+    let closing = || (shell.closing.iter()).filter(|closing| closing.output == *output && !locked);
+    for closing in closing().filter(|closing| closing.workspace.is_none()) {
+        let element = closing.element(renderer);
+        elements.extend(
+            element
+                .and_then(|e| crop_to_output(e.into()))
+                .map(Into::into),
+        );
+    }
+    let arriving = (shell.session_lock.as_ref())
+        .and_then(|lock| lock.arriving.as_ref())
+        .and_then(|arriving| arriving.step());
+
+    let mut draw = |stage: Stage| {
         match stage {
             Stage::ZoomUI => {
                 ZoomState::render(renderer, output, &mut |elem| {
@@ -841,16 +859,40 @@ where
                 });
             }
             Stage::SessionLock(lock_surface) => {
-                session_lock_elements(renderer, output, lock_surface, blur_strength, &mut |elem| {
-                    elements.extend(crop_to_output(elem.into()).map(Into::into))
-                })
+                let whole = output.geometry().size.as_logical().to_f64();
+                let middle = whole.to_point().downscale(2.0);
+                let step = arriving.unwrap_or(animation::THERE);
+                let shift = closing::slide(animation::Kind::Lock, step, closing::UP, whole);
+                session_lock_elements(
+                    renderer,
+                    output,
+                    lock_surface,
+                    shift,
+                    step.alpha,
+                    blur_strength,
+                    &mut |elem| {
+                        let elem = crop_growing(elem.into(), middle, step.scale);
+                        elements.extend(elem.map(Into::into))
+                    },
+                )
             }
             Stage::LayerPopup {
+                layer,
                 popup,
-                location,
+                mut location,
                 workspace_idx,
-                ..
             } => {
+                let step = animation::opening_menu(popup.wl_surface());
+                let growing = step.and_then(|step| {
+                    let parent = layer_map_for_output(output).layer_geometry(&layer)?;
+                    let mut place = bbox_from_surface_tree(popup.wl_surface(), (0, 0));
+                    place.loc += location.to_local(output).as_logical();
+                    let towards = closing::menu_direction(place, parent);
+                    let place = place.to_f64();
+                    let shift = closing::slide(animation::Kind::Menu, step, towards, place.size);
+                    location += shift.to_i32_round().as_global();
+                    Some((closing::shrink_to(place, towards) + shift, step))
+                });
                 let mut geometry = popup.geometry().as_global();
                 geometry.loc += location;
 
@@ -874,17 +916,19 @@ where
                         .to_physical_precise_round(scale),
                     geometry.to_local(output).as_logical().to_f64(),
                     Scale::from(scale),
-                    1.0,
+                    growing.map_or(1.0, |(_, step)| step.alpha),
                     false,
                     radii,
                     None,
                     blur_strength,
                     FRAME_TIME_FILTER,
                     &mut |elem| {
-                        elements.extend(
-                            crop_to_output(NamespacedElement::new(elem, namespace).into())
-                                .map(Into::into),
-                        )
+                        let elem = NamespacedElement::new(elem, namespace).into();
+                        let elem = match growing {
+                            Some((origin, step)) => crop_growing(elem, origin, step.scale),
+                            None => crop_to_output(elem),
+                        };
+                        elements.extend(elem.map(Into::into))
                     },
                     None,
                 )
@@ -966,14 +1010,15 @@ where
                 let alpha = match &overview.0 {
                     OverviewMode::Started(_, started) => {
                         (1.0 - (Instant::now().duration_since(*started).as_millis()
-                            / ANIMATION_DURATION.as_millis()) as f32)
+                            / animation::moving().as_millis())
+                            as f32)
                             .max(0.0)
                             * 0.4
                             + 0.6
                     }
                     OverviewMode::Ended(_, ended) => {
                         ((Instant::now().duration_since(*ended).as_millis()
-                            / ANIMATION_DURATION.as_millis()) as f32)
+                            / animation::moving().as_millis()) as f32)
                             * 0.4
                             + 0.6
                     }
@@ -991,14 +1036,15 @@ where
                 let alpha = match &overview.0 {
                     OverviewMode::Started(_, started) => {
                         (1.0 - (Instant::now().duration_since(*started).as_millis()
-                            / ANIMATION_DURATION.as_millis()) as f32)
+                            / animation::moving().as_millis())
+                            as f32)
                             .max(0.0)
                             * 0.4
                             + 0.6
                     }
                     OverviewMode::Ended(_, ended) => {
                         ((Instant::now().duration_since(*ended).as_millis()
-                            / ANIMATION_DURATION.as_millis()) as f32)
+                            / animation::moving().as_millis()) as f32)
                             * 0.4
                             + 0.6
                     }
@@ -1052,6 +1098,18 @@ where
                 );
             }
             Stage::Workspace { workspace, offset } => {
+                for closing in closing().filter(|c| c.workspace == Some(workspace.handle)) {
+                    let element = closing.element(renderer);
+                    if let Some(element) = element.and_then(|e| crop_to_output(e.into())) {
+                        elements.push(CosmicElement::Workspace(
+                            RelocateRenderElement::from_element(
+                                element,
+                                offset.to_physical_precise_round(scale),
+                                Relocate::Relative,
+                            ),
+                        ));
+                    }
+                }
                 workspace.render(
                     renderer,
                     last_active_seat,
@@ -1077,7 +1135,12 @@ where
         };
 
         ControlFlow::Continue(())
-    })?;
+    };
+    render_input_order::<()>(&shell, output, previous, current, element_filter, &mut draw)?;
+    // The desktop, until the lock screen covers it.
+    if arriving.is_some() {
+        order_behind_lock(&shell, output, previous, current, element_filter, &mut draw)?;
+    }
 
     Ok(elements)
 }
@@ -1086,6 +1149,8 @@ fn session_lock_elements<R>(
     renderer: &mut R,
     output: &Output,
     lock_surface: Option<&LockSurface>,
+    location: Point<f64, Logical>,
+    alpha: f32,
     blur_strength: usize,
     push: &mut dyn FnMut(SurfaceRenderElement<R>),
 ) where
@@ -1097,10 +1162,10 @@ fn session_lock_elements<R>(
         push_render_elements_from_surface_tree(
             renderer,
             surface.wl_surface(),
-            (0, 0),
+            location.to_physical(scale).to_i32_round(),
             bbox_from_surface_tree(surface.wl_surface(), (0, 0)).to_f64(),
             scale,
-            1.0,
+            alpha,
             false,
             [0; 4],
             None,

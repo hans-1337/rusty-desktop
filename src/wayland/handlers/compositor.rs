@@ -175,6 +175,15 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            // Some programs take the picture away before they close a window.
+            let disappears = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                matches!(attributes.pending().buffer, Some(BufferAssignment::Removed))
+            });
+            if disappears {
+                state.animate_closing(surface);
+            }
+
             let mut acquire_point = None;
             let maybe_dmabuf = with_states(surface, |surface_data| {
                 acquire_point = surface_data
@@ -258,6 +267,11 @@ impl CompositorHandler for State {
                 data.last_commit = Some(now);
             });
         });
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // Programs that just end don't close their windows before.
+        self.animate_closing(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {

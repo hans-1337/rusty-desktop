@@ -64,7 +64,7 @@ use smithay::{
     wayland::{
         compositor::{SurfaceAttributes, get_parent, with_states},
         seat::WaylandFocus,
-        session_lock::LockSurface,
+        session_lock::{LockSurface, SessionLocker},
         shell::{
             wlr_layer::{KeyboardInteractivity, Layer, LayerSurfaceCachedState},
             xdg::{XDG_POPUP_ROLE, XdgPopupSurfaceData},
@@ -97,6 +97,8 @@ use crate::{
     },
 };
 
+pub mod animation;
+pub mod closing;
 pub mod element;
 pub mod focus;
 pub mod grabs;
@@ -128,7 +130,6 @@ use self::{
     },
 };
 
-const ANIMATION_DURATION: Duration = Duration::from_millis(200);
 const GESTURE_MAX_LENGTH: f64 = 150.0;
 const GESTURE_POSITION_THRESHOLD: f64 = 0.5;
 const GESTURE_VELOCITY_THRESHOLD: f64 = 0.02;
@@ -157,13 +158,13 @@ impl OverviewMode {
         match self {
             OverviewMode::Started(_, start) => {
                 let percentage = Instant::now().duration_since(*start).as_millis() as f32
-                    / ANIMATION_DURATION.as_millis() as f32;
+                    / animation::moving().as_millis() as f32;
                 Some(ease(EaseInOutCubic, 0.0, 1.0, percentage))
             }
             OverviewMode::Active(_) => Some(1.0),
             OverviewMode::Ended(_, end) => {
                 let percentage = Instant::now().duration_since(*end).as_millis() as f32
-                    / ANIMATION_DURATION.as_millis() as f32;
+                    / animation::moving().as_millis() as f32;
                 if percentage < 1.0 {
                     Some(ease(EaseInOutCubic, 1.0, 0.0, percentage))
                 } else {
@@ -210,13 +211,13 @@ impl ResizeMode {
         match self {
             ResizeMode::Started(_, start, _) => {
                 let percentage = Instant::now().duration_since(*start).as_millis() as f32
-                    / ANIMATION_DURATION.as_millis() as f32;
+                    / animation::moving().as_millis() as f32;
                 Some(ease(EaseInOutCubic, 0.0, 1.0, percentage))
             }
             ResizeMode::Active(_, _) => Some(1.0),
             ResizeMode::Ended(end, _) => {
                 let percentage = Instant::now().duration_since(*end).as_millis() as f32
-                    / ANIMATION_DURATION.as_millis() as f32;
+                    / animation::moving().as_millis() as f32;
                 if percentage < 1.0 {
                     Some(ease(EaseInOutCubic, 1.0, 0.0, percentage))
                 } else {
@@ -294,6 +295,8 @@ pub struct Shell {
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub override_redirect_windows: Vec<X11Surface>,
     pub session_lock: Option<SessionLock>,
+    /// Pictures of what was closed a moment ago.
+    pub closing: Vec<closing::Closing>,
     pub seats: Seats,
     pub previous_workspace_idx: Option<(Serial, WeakOutput, usize)>,
     pub xwayland_keyboard_grab: Option<XWaylandKeyboardGrab<State>>,
@@ -325,6 +328,51 @@ pub struct Shell {
 pub struct SessionLock {
     pub ext_session_lock: ExtSessionLockV1,
     pub surfaces: HashMap<Output, LockSurface>,
+    /// While the lock screen is still moving in front of the desktop.
+    pub arriving: Option<Arriving>,
+}
+
+/// The desktop behind the lock screen can still be seen, but not used. The
+/// lock program is told that the screen is locked once it can't be seen either,
+/// because the computer may go to sleep right after that.
+#[derive(Debug)]
+pub struct Arriving {
+    locker: SessionLocker,
+    since: Instant,
+    /// Since when every screen has something to show.
+    ready: Option<Instant>,
+}
+
+impl Arriving {
+    /// So long a slow lock program can take, then the screen gets black.
+    const PATIENCE: Duration = Duration::from_millis(1500);
+
+    pub fn new(locker: SessionLocker) -> Self {
+        Arriving {
+            locker,
+            since: Instant::now(),
+            ready: None,
+        }
+    }
+
+    /// What the lock screen looks like now, `None` if it covers everything.
+    pub fn step(&self) -> Option<animation::Step> {
+        let kind = animation::Kind::Lock;
+        match self.ready {
+            Some(ready) if ready.elapsed() < kind.duration() => Some(kind.opening(ready.elapsed())),
+            None if self.since.elapsed() < Self::PATIENCE => Some(kind.opening(Duration::ZERO)),
+            _ => None,
+        }
+    }
+
+    /// A bit after the last step, so that it was really drawn.
+    fn is_over(&self) -> bool {
+        let end = match self.ready {
+            Some(ready) => ready + animation::Kind::Lock.duration(),
+            None => self.since + Self::PATIENCE,
+        };
+        Instant::now() >= end + Duration::from_millis(50)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,7 +675,7 @@ impl WorkspaceSet {
             match start {
                 WorkspaceDelta::Shortcut(st) => {
                     if Instant::now().duration_since(st).as_millis() as f32
-                        >= ANIMATION_DURATION.as_millis() as f32
+                        >= animation::moving().as_millis() as f32
                     {
                         self.previously_active = None;
                     }
@@ -1746,6 +1794,7 @@ impl Shell {
             pending_activations: HashMap::new(),
             override_redirect_windows: Vec::new(),
             session_lock: None,
+            closing: Vec::new(),
             previous_workspace_idx: None,
             xwayland_keyboard_grab: None,
 
@@ -2452,9 +2501,40 @@ impl Shell {
                     .get::<crate::backend::render::cursor::CursorState>()
                     .is_some_and(|state| state.lock().unwrap().is_magnifying())
             })
+            || !self.closing.is_empty()
+            || (self.session_lock.as_ref()).is_some_and(|lock| lock.arriving.is_some())
+            || animation::menus_are_opening()
+    }
+
+    /// Moves the lock screen in front of the desktop, and tells its program
+    /// when that is done.
+    fn update_session_lock(&mut self) {
+        let screens: Vec<Output> = self.outputs().cloned().collect();
+        let Some(lock) = &mut self.session_lock else {
+            return;
+        };
+        let Some(arriving) = &mut lock.arriving else {
+            return;
+        };
+        if arriving.ready.is_none()
+            && screens.iter().all(|output| {
+                (lock.surfaces.get(output))
+                    .is_some_and(|surface| closing::has_picture(surface.wl_surface()))
+            })
+        {
+            arriving.ready = Some(Instant::now());
+        }
+        if arriving.is_over()
+            && let Some(arriving) = lock.arriving.take()
+        {
+            arriving.locker.lock();
+        }
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
+        self.closing.retain(|closing| !closing.is_over());
+        self.update_session_lock();
+
         let mut clients = HashMap::new();
         for set in self.workspaces.sets.values_mut() {
             set.sticky_layer.update_animation_state();
@@ -2487,8 +2567,10 @@ impl Shell {
             let (reverse_duration, trigger) =
                 if let OverviewMode::Started(trigger, start) = self.overview_mode.clone() {
                     (
-                        ANIMATION_DURATION
-                            - Instant::now().duration_since(start).min(ANIMATION_DURATION),
+                        animation::moving()
+                            - Instant::now()
+                                .duration_since(start)
+                                .min(animation::moving()),
                         Some(trigger),
                     )
                 } else {
@@ -2500,7 +2582,7 @@ impl Shell {
 
     pub fn overview_mode(&self) -> (OverviewMode, Option<SwapIndicator>) {
         if let OverviewMode::Started(trigger, timestamp) = &self.overview_mode
-            && Instant::now().duration_since(*timestamp) > ANIMATION_DURATION
+            && Instant::now().duration_since(*timestamp) > animation::moving()
         {
             return (
                 OverviewMode::Active(trigger.clone()),
@@ -2508,7 +2590,7 @@ impl Shell {
             );
         }
         if let OverviewMode::Ended(_, timestamp) = &self.overview_mode
-            && Instant::now().duration_since(*timestamp) > ANIMATION_DURATION
+            && Instant::now().duration_since(*timestamp) > animation::moving()
         {
             return (OverviewMode::None, None);
         }
@@ -2545,7 +2627,7 @@ impl Shell {
 
     pub fn resize_mode(&self) -> (ResizeMode, Option<ResizeIndicator>) {
         if let ResizeMode::Started(binding, timestamp, direction) = &self.resize_mode
-            && Instant::now().duration_since(*timestamp) > ANIMATION_DURATION
+            && Instant::now().duration_since(*timestamp) > animation::moving()
         {
             return (
                 ResizeMode::Active(binding.clone(), *direction),
@@ -2553,7 +2635,7 @@ impl Shell {
             );
         }
         if let ResizeMode::Ended(timestamp, _) = self.resize_mode
-            && Instant::now().duration_since(timestamp) > ANIMATION_DURATION
+            && Instant::now().duration_since(timestamp) > animation::moving()
         {
             return (ResizeMode::None, None);
         }
@@ -2713,12 +2795,12 @@ impl Shell {
     ) {
         match &self.overview_mode {
             OverviewMode::Started(trigger, timestamp)
-                if Instant::now().duration_since(*timestamp) > ANIMATION_DURATION =>
+                if Instant::now().duration_since(*timestamp) > animation::moving() =>
             {
                 self.overview_mode = OverviewMode::Active(trigger.clone());
             }
             OverviewMode::Ended(_, timestamp)
-                if Instant::now().duration_since(*timestamp) > ANIMATION_DURATION =>
+                if Instant::now().duration_since(*timestamp) > animation::moving() =>
             {
                 self.overview_mode = OverviewMode::None;
                 self.swap_indicator = None;
@@ -2728,12 +2810,12 @@ impl Shell {
 
         match &self.resize_mode {
             ResizeMode::Started(binding, timestamp, direction)
-                if Instant::now().duration_since(*timestamp) > ANIMATION_DURATION =>
+                if Instant::now().duration_since(*timestamp) > animation::moving() =>
             {
                 self.resize_mode = ResizeMode::Active(binding.clone(), *direction);
             }
             ResizeMode::Ended(timestamp, _)
-                if Instant::now().duration_since(*timestamp) > ANIMATION_DURATION =>
+                if Instant::now().duration_since(*timestamp) > animation::moving() =>
             {
                 self.resize_mode = ResizeMode::None;
                 self.resize_indicator = None;
@@ -3173,6 +3255,13 @@ impl Shell {
 
         if should_be_minimized {
             self.minimize_request(&window, ModalBehavior::Ignore);
+        } else {
+            for set in self.workspaces.sets.values_mut() {
+                set.sticky_layer.animate_opening(&mapped);
+                for workspace in &mut set.workspaces {
+                    workspace.floating_layer.animate_opening(&mapped);
+                }
+            }
         }
 
         let new_target = if should_be_minimized {

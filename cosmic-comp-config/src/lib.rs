@@ -67,6 +67,46 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// How windows, menus and the lock screen appear and disappear.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimationStyle {
+    None,
+    Fade,
+    #[default]
+    Zoom,
+    Slide,
+    Bounce,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationConfig {
+    pub enabled: bool,
+    /// In percent: 200 is twice as fast.
+    pub speed: u32,
+    pub windows: AnimationStyle,
+    /// Of the taskbar, such as the Start menu.
+    pub menus: AnimationStyle,
+    pub lock: AnimationStyle,
+    pub minimize: bool,
+    /// Also when they are maximized or snapped, and when switching workspaces.
+    pub move_windows: bool,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        AnimationConfig {
+            enabled: true,
+            speed: 100,
+            windows: AnimationStyle::Zoom,
+            menus: AnimationStyle::Slide,
+            lock: AnimationStyle::Fade,
+            minimize: true,
+            move_windows: true,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecorationPreference {
     ClientSide,
@@ -115,6 +155,7 @@ pub struct CosmicCompConfig {
     pub cursor_size: Option<u32>,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
+    pub animations: AnimationConfig,
 }
 
 impl Default for CosmicCompConfig {
@@ -156,6 +197,7 @@ impl Default for CosmicCompConfig {
             cursor_size: None,
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
+            animations: AnimationConfig::default(),
         }
     }
 }

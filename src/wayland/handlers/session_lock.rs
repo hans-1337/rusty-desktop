@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::SessionLock, state::State, utils::prelude::*};
+use crate::{
+    shell::{
+        Arriving, SessionLock,
+        animation::{AnimationStyle, Kind},
+    },
+    state::State,
+    utils::prelude::*,
+};
 use smithay::{
     output::Output,
     reexports::wayland_server::{Resource, protocol::wl_output::WlOutput},
@@ -31,10 +38,19 @@ impl SessionLockHandler for State {
         }
 
         let ext_session_lock = locker.ext_session_lock().clone();
-        locker.lock();
+        // If the last lock program crashed, the desktop must stay hidden.
+        let hidden = shell.session_lock.is_some();
+        let arriving = if hidden || Kind::Lock.style() == AnimationStyle::None {
+            locker.lock();
+            None
+        } else {
+            Some(Arriving::new(locker))
+        };
+        shell.closing.clear();
         shell.session_lock = Some(SessionLock {
             ext_session_lock,
             surfaces: HashMap::new(),
+            arriving,
         });
 
         for output in shell.outputs() {
@@ -43,6 +59,7 @@ impl SessionLockHandler for State {
     }
 
     fn unlock(&mut self) {
+        self.animate_unlocking();
         let mut shell = self.common.shell.write();
         shell.session_lock = None;
 

@@ -49,8 +49,9 @@ mod types;
 use cosmic::config::CosmicTk;
 pub use cosmic_comp_config::EdidProduct;
 use cosmic_comp_config::{
-    ActivationPolicy, AppearanceConfig, CosmicCompConfig, CursorHideConfig, DecorationPreference,
-    KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling, XwaylandEavesdropping, ZoomConfig,
+    ActivationPolicy, AnimationConfig, AppearanceConfig, CosmicCompConfig, CursorHideConfig,
+    DecorationPreference, KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling,
+    XwaylandEavesdropping, ZoomConfig,
     input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride},
     output::comp::{
         OutputConfig, OutputInfo, OutputState, OutputsConfig, TransformDef, load_outputs,
@@ -341,6 +342,8 @@ impl Config {
                 .a11y_state
                 .set_screen_filter(filter_conf.color_filter);
         });
+
+        crate::shell::animation::configure(cosmic_comp_config.animations);
 
         Config {
             dynamic_conf: Self::load_dynamic(&xdg),
@@ -984,6 +987,11 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                     state.common.config.cosmic_conf.accessibility_zoom = new;
                     state.common.update_config();
                 }
+            }
+            "animations" => {
+                let new = get_config::<AnimationConfig>(&config, "animations");
+                state.common.config.cosmic_conf.animations = new;
+                crate::shell::animation::configure(new);
             }
             "appearance_settings" => {
                 let new = get_config::<AppearanceConfig>(&config, "appearance_settings");

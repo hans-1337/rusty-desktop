@@ -11,7 +11,7 @@ use std::{
 
 use desktop::{
     canvas::Rect,
-    config::{Fit, Look},
+    config::{Config, Fit, OnBattery},
     icons::scaled,
     lang::t,
     live,
@@ -181,7 +181,8 @@ pub struct Scenes {
 }
 
 impl Scenes {
-    fn update(&mut self, look: &Look, scale: f32) {
+    fn update(&mut self, config: &Config, scale: f32) {
+        let look = &config.look;
         let colors = (look.dark, look.accent.clone(), scale as u32);
         if self.colors == colors && !self.pictures.is_empty() {
             return;
@@ -192,7 +193,11 @@ impl Scenes {
         self.pictures = (live::NAMES.iter())
             .filter_map(|name| {
                 let mut picture = Pixmap::new(width, height)?;
-                let drawn = live::preview(name, look, width, height);
+                let options = live::Options {
+                    wallpaper: format!("live:{name}"),
+                    ..config.live(false)
+                };
+                let drawn = live::preview(&options, width, height);
                 for (pixel, color) in picture.pixels_mut().iter_mut().zip(drawn) {
                     let [blue, green, red, _] = color.to_le_bytes();
                     *pixel = tiny_skia::ColorU8::from_rgba(red, green, blue, 255).premultiply();
@@ -205,13 +210,13 @@ impl Scenes {
 
 impl Settings {
     pub fn wallpaper_page(&mut self, ui: &mut Ui, rows: &mut Rows) {
+        self.scenes.update(&self.config, ui.scale());
         let look = &mut self.config.look;
         let mut chosen = None;
         let gap = 10.0;
         let (width, height) = (PREVIEW.0 as f32, PREVIEW.1 as f32);
 
         rows.title(ui, t("Moving", "Pohyblivé"));
-        self.scenes.update(look, ui.scale());
         let place = rows.open(ui);
         rows.y += 14.0;
         let columns = ((place.width + gap) / (width + gap)).floor().max(1.0) as usize;
@@ -237,13 +242,23 @@ impl Settings {
         rows.y += live::NAMES.len().div_ceil(columns) as f32 * (height + 30.0) + 4.0;
         if live::is_live(&look.wallpaper) {
             let mut fps = look.live_fps as f32;
-            let text = t("Pictures per second", "Obrázků za sekundu");
+            let text = t("Most pictures per second", "Nejvíc obrázků za sekundu");
             rows.slider(ui, text, (10.0, 60.0), 5.0, &mut fps);
             look.live_fps = fps as u32;
             if is_laptop() {
-                let text = t("Stand still on battery", "Na baterii stát");
-                let help = t("Saves some power", "Šetří trochu energie");
-                rows.switch(ui, text, help, &mut look.live_pause_on_battery);
+                let ways = [OnBattery::Still, OnBattery::Slower, OnBattery::Same];
+                let labels = [
+                    t("Stand still", "Stát"),
+                    t("Slower", "Pomaleji"),
+                    t("The same", "Stejně"),
+                ];
+                let mut way = (ways.iter())
+                    .position(|way| *way == look.live_on_battery)
+                    .unwrap_or(0);
+                let text = t("On battery", "Na baterii");
+                if rows.choices(ui, text, "", &labels, &mut way) {
+                    look.live_on_battery = ways[way];
+                }
             }
         }
 

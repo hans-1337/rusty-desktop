@@ -32,6 +32,7 @@ use crate::{
     backend::render::{IndicatorShader, Key, Usage, element::AsGlowRenderer},
     shell::{
         CosmicSurface, Direction, ManagedLayer, MoveResult, ResizeMode,
+        animation::{self, AnimationStyle},
         element::{
             CosmicMapped, CosmicMappedRenderElement, CosmicWindow, MaximizedState,
             resize_indicator::ResizeIndicator,
@@ -53,8 +54,6 @@ mod grabs;
 pub mod keyboard_snap;
 pub use self::grabs::*;
 
-pub const ANIMATION_DURATION: Duration = Duration::from_millis(200);
-pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
 const SHAKE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
 const SHAKE_AMPLITUDE: f32 = 10.0;
 
@@ -90,6 +89,8 @@ enum Animation {
         start: Instant,
         geometry: Rectangle<i32, Local>,
     },
+    /// A new window. It can still move, so its place isn't remembered.
+    Open { start: Instant },
 }
 
 impl Animation {
@@ -99,33 +100,36 @@ impl Animation {
             Animation::Minimize { start, .. } => start,
             Animation::Unminimize { start, .. } => start,
             Animation::Shake { start, .. } => start,
+            Animation::Open { start } => start,
         }
     }
 
     fn alpha(&self) -> f32 {
         match self {
             Animation::Tiled { .. } | Animation::Shake { .. } => 1.0,
+            Animation::Open { start } => animation::Kind::Window.opening(start.elapsed()).alpha,
             Animation::Minimize { start, .. } => {
                 let percentage = Instant::now()
                     .duration_since(*start)
-                    .min(MINIMIZE_ANIMATION_DURATION)
+                    .min(animation::minimizing())
                     .as_secs_f32()
-                    / MINIMIZE_ANIMATION_DURATION.as_secs_f32();
+                    / animation::minimizing().as_secs_f32();
                 1.0 - ((percentage - 0.5).max(0.0) * 2.0)
             }
             Animation::Unminimize { start, .. } => {
                 let percentage = Instant::now()
                     .duration_since(*start)
-                    .min(MINIMIZE_ANIMATION_DURATION)
+                    .min(animation::minimizing())
                     .as_secs_f32()
-                    / MINIMIZE_ANIMATION_DURATION.as_secs_f32();
+                    / animation::minimizing().as_secs_f32();
                 (percentage * 2.0).min(1.0)
             }
         }
     }
 
-    fn previous_geometry(&self) -> &Rectangle<i32, Local> {
-        match self {
+    /// Where the window was before, if the animation knows that.
+    fn previous_geometry(&self) -> Option<&Rectangle<i32, Local>> {
+        Some(match self {
             Animation::Tiled {
                 previous_geometry, ..
             } => previous_geometry,
@@ -136,7 +140,8 @@ impl Animation {
                 previous_geometry, ..
             } => previous_geometry,
             Animation::Shake { geometry, .. } => geometry,
-        }
+            Animation::Open { .. } => return None,
+        })
     }
 
     fn geometry(
@@ -147,6 +152,14 @@ impl Animation {
         gaps: (i32, i32),
     ) -> Rectangle<i32, Local> {
         let (duration, target_rect) = match self {
+            Animation::Open { start } => {
+                let step = animation::Kind::Window.opening(start.elapsed());
+                let full = current_geometry.to_f64();
+                let size = full.size.upscale(step.scale);
+                let mut loc = full.loc + (full.size - size).downscale(2.0).to_point();
+                loc.y += step.shift * animation::SLIDE;
+                return Rectangle::new(loc, size).to_i32_round();
+            }
             Animation::Shake { start, geometry } => {
                 let progress = Instant::now()
                     .duration_since(*start)
@@ -167,7 +180,7 @@ impl Animation {
             }
             | Animation::Unminimize {
                 target_geometry, ..
-            } => (MINIMIZE_ANIMATION_DURATION, *target_geometry),
+            } => (animation::minimizing(), *target_geometry),
             Animation::Tiled { .. } => {
                 let target_geometry = if let Some(target_rect) =
                     tiled_state.map(|state| state.relative_geometry(output_geometry, gaps))
@@ -176,10 +189,10 @@ impl Animation {
                 } else {
                     current_geometry
                 };
-                (ANIMATION_DURATION, target_geometry)
+                (animation::moving(), target_geometry)
             }
         };
-        let previous_rect = *self.previous_geometry();
+        let previous_rect = self.previous_geometry().copied().unwrap_or(target_rect);
         let start = *self.start();
         let now = Instant::now();
         let progress =
@@ -412,6 +425,7 @@ impl FloatingLayout {
                     }
                     Animation::Minimize { .. }
                     | Animation::Tiled { .. }
+                    | Animation::Open { .. }
                     | Animation::Shake { .. } => {}
                 }
             } else {
@@ -1463,15 +1477,37 @@ impl FloatingLayout {
         let was_empty = self.animations.is_empty();
         self.animations.retain(|_, anim| {
             let duration = match anim {
-                Animation::Tiled { .. } => ANIMATION_DURATION,
+                Animation::Tiled { .. } => animation::moving(),
                 Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
-                _ => MINIMIZE_ANIMATION_DURATION,
+                Animation::Open { .. } => animation::Kind::Window.duration(),
+                _ => animation::minimizing(),
             };
             Instant::now().duration_since(*anim.start()) < duration
         });
         if self.animations.is_empty() != was_empty {
             self.dirty.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// For a window that was just mapped.
+    pub fn animate_opening(&mut self, mapped: &CosmicMapped) {
+        if animation::Kind::Window.style() == AnimationStyle::None
+            || self.space.element_geometry(mapped).is_none()
+        {
+            return;
+        }
+        let start = Instant::now();
+        self.animations
+            .insert(mapped.clone(), Animation::Open { start });
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The geometry that a window is drawn with before it is animated.
+    fn geometry_before(&self, elem: &CosmicMapped) -> Rectangle<i32, Local> {
+        self.animations
+            .get(elem)
+            .and_then(|anim| anim.previous_geometry().copied())
+            .unwrap_or_else(|| self.space.element_geometry(elem).unwrap().as_local())
     }
 
     pub fn shake(&mut self, mapped: &CosmicMapped) {
@@ -1529,11 +1565,8 @@ impl FloatingLayout {
             .map(|(elem, _)| elem)
             .chain(self.space.elements().rev())
         {
-            let (geometry, alpha) = self
-                .animations
-                .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
-                .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
+            let geometry = self.geometry_before(elem);
+            let alpha = alpha * self.animations.get(elem).map_or(1.0, Animation::alpha);
 
             let render_location = geometry.loc - elem.geometry().loc.as_local();
             elem.push_popup_render_elements(
@@ -1582,15 +1615,12 @@ impl FloatingLayout {
             .map(|(elem, _)| elem)
             .chain(self.space.elements().rev())
         {
-            let (mut geometry, alpha) = self
-                .animations
-                .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
-                .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
+            let original_geo = self.geometry_before(elem);
+            let mut geometry = original_geo;
+            let alpha = alpha * self.animations.get(elem).map_or(1.0, Animation::alpha);
             let render_location = geometry.loc - elem.geometry().loc.as_local();
 
             let maybe_map = if let Some(anim) = self.animations.get(elem) {
-                let original_geo = anim.previous_geometry();
                 geometry = anim.geometry(
                     output_geometry,
                     self.space

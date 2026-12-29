@@ -4,7 +4,7 @@
 //! accent color, keyboard, mouse and touchpad. It reads them from its own files.
 
 use crate::{
-    config::{Config, Mouse, Touchpad, config_home, write},
+    config::{Animations, Config, Mouse, Touchpad, config_home, write},
     theme::{Theme, parse},
 };
 
@@ -44,6 +44,21 @@ pub fn apply(config: &Config) {
     comp("cursor_size", format!("Some({size})"));
     let shake = config.mouse.shake_to_find.to_string();
     comp("cursor_shake_to_find", shake);
+    comp("animations", animations(&config.animations));
+}
+
+fn animations(animations: &Animations) -> String {
+    format!(
+        "(enabled: {}, speed: {}, windows: {:?}, menus: {:?}, lock: {:?}, minimize: {}, \
+         move_windows: {})",
+        animations.on,
+        animations.speed.clamp(20, 500),
+        animations.windows,
+        animations.menus,
+        animations.lock,
+        animations.minimize,
+        animations.move_windows,
+    )
 }
 
 fn speed(speed: f32, acceleration: bool) -> String {
