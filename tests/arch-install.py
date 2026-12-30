@@ -13,6 +13,7 @@ change of arch.sh.
 import functools
 import http.server
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -28,6 +29,8 @@ OVMF = pathlib.Path("/usr/share/OVMF")
 USER, PASSWORD = "honza", "heslotest"
 # Everything that could go wrong on the way to the new system.
 SECOND, STRANGE = "guest1", ' a:b\\c$"1\' '
+# Colours, and notes of systemd for the terminal.
+HIDDEN = r"\x1b\].*?(\x1b\\|\x07)|\x1b\[[0-9;?]*[a-zA-Z]"
 PROMPT = "READY-FOR-MORE> "
 # The new system speaks Czech.
 SUDO = r"\[sudo\][^\n]*: ?"
@@ -111,7 +114,7 @@ class Computer:
             which = self.serial.expect([PROMPT, SUDO], timeout=wait)
             said += self.serial.before
             if which == 0:
-                return said.replace("\r", "").strip()
+                return re.sub(HIDDEN, "", said).replace("\r", "").strip()
             self.serial.sendline(PASSWORD)
 
     def log_in(self, name, password):
@@ -229,6 +232,7 @@ def install():
 
 def look_inside(pc):
     say("Looking at the new system")
+    pc.run("sudo true")  # the first time, it explains itself
     failed = pc.run("systemctl --failed --no-legend --plain")
     check("no service failed", not failed, failed)
     for name, command, expected in [
@@ -251,7 +255,7 @@ def look_inside(pc):
         ("log is private", "stat -c '%U %a' /var/log/arch-install.log", "root 600"),
         ("no passwords in the log", f"sudo grep -c {PASSWORD} /var/log/arch-install.log", "0"),
         ("libraries", "ldd /usr/local/bin/* /usr/local/lib/rusty-*/* 2>/dev/null | grep -c 'not found'", "0"),
-        ("only Arch replaces Arch", "pacman -Sl cachyos | grep installed | cut -d' ' -f2 | xargs",
+        ("only Arch replaces Arch", "LC_ALL=C pacman -Qi | awk '/^Name/ {n = $3} /^Packager.*[Cc]achy/ {print n}' | xargs",
          "cachyos-eac-signing-key cachyos-keyring linux-cachyos-eac"),
         ("nothing left over", "ls /var/tmp /var/cache | grep -cE 'aur|eac'", "0"),
         ("AUR", "pacman -Qmq | grep -v debug | xargs", None),
@@ -263,7 +267,7 @@ def look_inside(pc):
             check(name, said == expected, f"is {said!r} and not {expected!r}")
     for unit in "rusty-login NetworkManager bluetooth fstrim.timer systemd-boot-update".split():
         check(unit, pc.run(f"systemctl is-enabled {unit}") == "enabled")
-    for program in ("rex rexplorer rzip rcode allpack rusty-lock desktop-settings yay steam claude-desktop "
+    for program in ("rex rexplorer rzip rcode allpack rusty-lock rusty-desktop yay steam claude-desktop "
                     "firefox grayjay eac-setup eac-status").split():
         check(program, pc.run(f"command -v {program} >/dev/null; echo $?") == "0")
     print(pc.run("cat ~/.config/desktop/settings.toml /etc/vconsole.conf; df -h / /boot; free -m; sudo bootctl list"))
@@ -288,12 +292,12 @@ def look_at_desktop(pc):
 def set_up_eac(pc):
     say("Setting up the kernel for EAC")
     pc.serial.sendline("sudo eac-setup; echo result $?")
+    answers = {r"\[y/N\] ": "y", r"\[[AY]/n\]": "", SUDO: PASSWORD, r"result (\d+)": None}
     while True:
-        which = pc.serial.expect([r"\[y/N\] ", r"\[Y/n\] ", SUDO, r"result (\d+)"],
-                                 timeout=15 * MINUTE)
-        if which == 3:
+        answer = list(answers.values())[pc.serial.expect(list(answers), timeout=15 * MINUTE)]
+        if answer is None:
             break
-        pc.serial.sendline(PASSWORD if which == 2 else "y")
+        pc.serial.sendline(answer)
     check("eac-setup", pc.serial.match.group(1) == "0")
     pc.serial.expect_exact(PROMPT)
     pc.turn_off()

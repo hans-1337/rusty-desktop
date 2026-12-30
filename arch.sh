@@ -29,11 +29,11 @@ packages=(
     base base-devel linux linux-firmware sof-firmware alsa-ucm-conf wireless-regdb
     networkmanager openssh dosfstools e2fsprogs efibootmgr smartmontools
     # What Rusty Desktop needs
-    libinput libdisplay-info seatd mesa pixman libxkbcommon fontconfig xorg-xwayland
+    libinput libdisplay-info seatd mesa pixman libxkbcommon fontconfig xorg-xwayland xorg-xrdb
     libpulse bluez bluez-utils upower power-profiles-daemon polkit greetd gnome-keyring
     noto-fonts noto-fonts-cjk noto-fonts-emoji breeze-icons
     xdg-utils xdg-user-dirs xdg-desktop-portal-gtk shared-mime-info desktop-file-utils
-    pipewire pipewire-alsa pipewire-jack pipewire-pulse wireplumber gst-plugin-pipewire ffmpeg
+    pipewire pipewire-alsa pipewire-jack pipewire-pulse wireplumber rtkit gst-plugin-pipewire ffmpeg
     # Programs
     firefox kitty git github-cli nano vim htop fastfetch wget rustup cmake just
 )
