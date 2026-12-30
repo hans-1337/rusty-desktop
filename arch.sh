@@ -20,6 +20,10 @@ cachyos_key=882DCFE48E2051D48E2562ABF3B607488DB35A47
 esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 temporary_rule=$new/etc/sudoers.d/zz-installing
 
+# The answers to the questions. An empty one means no.
+layouts="" boot="" root="" swap="" keep_boot="" host="" zone=""
+want_eac="" want_steam="" want_aur=""
+
 packages=(
     # The system
     base base-devel linux linux-firmware sof-firmware alsa-ucm-conf wireless-regdb
@@ -96,25 +100,42 @@ ask_password() {
 info() { lsblk -dnro "$2" "$1"; }
 size_of() { lsblk -dnbro SIZE "$1"; }
 
-# The partitions that nobody uses right now, so not the USB stick.
+disk_of() { echo "/dev/$(info "$1" PKNAME)"; }
+
+# The disk that Arch Linux was started from. It can copy itself to the memory, so
+# the USB stick doesn't have to look busy.
+find_stick() {
+    local id
+    id=$(sed -n 's/.*archisosearchuuid=\([^ ]*\).*/\1/p' /proc/cmdline)
+    stick=$(lsblk -pnro PKNAME,NAME,UUID | awk -v id="$id" 'id != "" && $NF == id {print $1; exit}')
+}
+
+# The partitions that nobody uses right now. Encrypted ones that are open and
+# parts of a RAID have something below them.
 find_partitions() {
     local name kind
     partitions=()
     while read -r name kind; do
         [ "$kind" = part ] || continue
+        [ "$(disk_of "$name")" != "$stick" ] || continue
+        [ "$(lsblk -nro NAME "$name" | wc -l)" = 1 ] || continue
         [ -z "$(lsblk -nro MOUNTPOINTS "$name" | tr -d '[:space:]')" ] || continue
         partitions+=("$name")
     done < <(lsblk -pnro NAME,TYPE)
 }
 
+# describe PARTITION: its size, what is on it, and on which disk it is
+describe() {
+    printf '%8s  %-12s %-16s %s' "$(info "$1" SIZE)" "$(info "$1" FSTYPE)" "$(lsblk -dno LABEL "$1")" \
+        "$(lsblk -dno MODEL,TRAN "$(disk_of "$1")" | tr -s ' ')"
+}
+
 show_partitions() {
-    local index part
+    local index
     echo
-    printf '   %3s  %-18s %8s  %-10s %s\n' "" Partition Size Contains Name
+    printf '   %3s  %-16s %8s  %-12s %-16s %s\n' "" Partition Size Contains Name Disk
     for index in "${!partitions[@]}"; do
-        part=${partitions[index]}
-        printf '   %3s  %-18s %8s  %-10s %s\n' "$((index + 1))" "$part" "$(info "$part" SIZE)" \
-            "$(info "$part" FSTYPE)" "$(info "$part" LABEL)"
+        printf '   %3s  %-16s %s\n' "$((index + 1))" "${partitions[index]}" "$(describe "${partitions[index]}")"
     done
     echo
 }
@@ -140,6 +161,7 @@ show_disks() { lsblk -po NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS,MODEL "$@"; }
 change_partitions() {
     local disk disks
     title "Partitions"
+    find_stick
     note "You need these partitions on a GPT disk:"
     note "  boot   1 GB            type \"EFI System\""
     note "  swap   like your RAM   type \"Linux swap\" (you can leave it out)"
@@ -148,7 +170,7 @@ change_partitions() {
     show_disks
     echo
     while yes_no "Create or change partitions now?" n; do
-        mapfile -t disks < <(lsblk -dpnro NAME,TYPE | awk '$2 == "disk" {print $1}')
+        mapfile -t disks < <(lsblk -dpnro NAME,TYPE | awk -v stick="$stick" '$2 == "disk" && $1 != stick {print $1}')
         ask disk "Which disk? (${disks[*]})" "" '^/dev/[a-z0-9]+$' "It looks like /dev/nvme0n1 or /dev/sda."
         if [[ " ${disks[*]} " != *" $disk "* ]]; then
             warn "There is no disk $disk."
@@ -168,7 +190,7 @@ choose_partitions() {
     while true; do
         show_partitions
         pick boot "Number of the boot partition" ""
-        pick root "Number of the root partition (everything on it will be deleted)" ""
+        pick root "Number of the root partition (everything on it gets erased)" ""
         pick swap "Number of the swap partition, 0 for none" 0
         if [ "$boot" = "$root" ] || [ "$boot" = "$swap" ] || [ "$root" = "$swap" ]; then
             warn "Each one has to be a different partition."
@@ -187,7 +209,7 @@ choose_partitions() {
 
 # Other systems, like Windows, can start from the same partition.
 ask_keep_boot() {
-    local folder name found="" default=n
+    local folder name found="" default=n free arch=
     keep_boot=
     [ "$(info "$boot" FSTYPE)" = vfat ] || return 0
     folder=$(mktemp -d)
@@ -200,17 +222,28 @@ ask_keep_boot() {
             *) default=y ;;
         esac
     done < <(find "$folder/EFI" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)
+    free=$(($(df --output=avail -B1 "$folder" | tail -1) / 1000000))
+    if [ -e "$folder/vmlinuz-linux" ]; then arch=1; fi
     umount "$folder"
     rmdir "$folder"
     [ -n "$found" ] || return 0
     echo
     note "Something can already start from the boot partition: $found"
     note "Windows is called Microsoft here. Keep it if you still want to use another system."
-    if yes_no "Keep what is there?" "$default"; then keep_boot=1; fi
+    if [ -n "$arch" ]; then
+        warn "There is a kernel of another Arch Linux, too. It gets replaced either way, so if you"
+        warn "still need that Arch Linux, stop here with Ctrl+C and use another boot partition."
+    fi
+    yes_no "Keep what is there?" "$default" || return 0
+    keep_boot=1
+    [ "$free" -ge 400 ] || stop "Only $free MB are free on $boot, and the kernels need 400 MB. \
+Make some space or another boot partition. Nothing was changed."
 }
 
 ask_users() {
     local name full password names=" "
+    # Users of the new system that the USB stick doesn't have.
+    local reserved=" greeter rtkit avahi cups colord geoclue flatpak brltty saned "
     title "Users"
     note "The first user is the administrator."
     users=() full_names=() passwords=() admins=()
@@ -218,7 +251,7 @@ ask_users() {
         ask name "Name to log in with (small letters)" "" '^[a-z_][a-z0-9_-]{0,30}$' \
             "Only small letters, numbers, - and _, and a letter first."
         if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null ||
-            [[ $names == *" $name "* ]]; then
+            [[ "$names$reserved" == *" $name "* ]]; then
             warn "This name is already taken."
             continue
         fi
@@ -289,19 +322,19 @@ confirm() {
     local index answer
     title "Summary"
     if [ -n "$keep_boot" ]; then
-        note "boot   $boot  (its files stay)"
+        note "boot   the files stay   $boot $(describe "$boot")"
     else
-        warn "boot   $boot  WILL BE DELETED  ($(info "$boot" SIZE) $(info "$boot" FSTYPE))"
+        warn "boot   GETS ERASED      $boot $(describe "$boot")"
     fi
-    warn "root   $root  WILL BE DELETED  ($(info "$root" SIZE) $(info "$root" FSTYPE))"
-    if [ -n "$swap" ]; then warn "swap   $swap  WILL BE DELETED  ($(info "$swap" SIZE) $(info "$swap" FSTYPE))"; fi
+    warn "root   GETS ERASED      $root $(describe "$root")"
+    if [ -n "$swap" ]; then warn "swap   GETS ERASED      $swap $(describe "$swap")"; fi
     note "name   $host, $language, $zone, keyboard $layouts"
     for index in "${!users[@]}"; do
         note "user   ${users[index]}${admins[index]:+ (administrator)}"
     done
     note "extras ${want_eac:+kernel for EAC v2, }${want_steam:+Steam, }${want_aur:+yay, Claude and Grayjay}"
     echo
-    read -rp "Type yes to delete these partitions and install: " answer
+    read -rp "Type yes to erase these partitions and install: " answer
     [ "$answer" = yes ] || stop "Nothing was installed."
 }
 
@@ -322,6 +355,7 @@ optional() {
     )
     result=$?
     set -e
+    rm -f "$temporary_rule"
     if [ $result != 0 ]; then
         warn "That didn't work: $name"
         problems+=("$name")
@@ -334,7 +368,7 @@ prepare_disks() {
     # The firmware only finds the boot partition with the right type.
     if [ "$(info "$boot" PARTTYPE)" != "$esp_type" ]; then
         number=$(cat "/sys/class/block/${boot##*/}/partition")
-        sfdisk --part-type "/dev/$(info "$boot" PKNAME)" "$number" "$esp_type"
+        sfdisk --part-type "$(disk_of "$boot")" "$number" "$esp_type"
         udevadm settle
     fi
     if [ -z "$keep_boot" ]; then mkfs.fat -F 32 -n BOOT "$boot"; fi
@@ -395,6 +429,12 @@ install_system() {
         if [[ $layouts == *,* ]]; then echo "XKBOPTIONS=grp:shifts_toggle"; fi
     } >"$new/etc/vconsole.conf"
     pacstrap -K "$new" "${packages[@]}"
+    # pacman doesn't stop when the boot partition is full.
+    if ! [ -s "$new/boot/vmlinuz-linux" ] || ! in_new lsinitcpio /boot/initramfs-linux.img >/dev/null; then
+        echo "The kernel didn't arrive on $boot completely. Is it full?"
+        df -h "$new/boot"
+        return 1
+    fi
     genfstab -U "$new" >>"$new/etc/fstab"
 }
 
@@ -409,13 +449,14 @@ set_up_system() {
     sed -i 's/^#\(Color\)$/\1/' "$new/etc/pacman.conf"
 
     # What new users start with.
+    local between='","'
     mkdir -p "$new/etc/skel/.config/desktop"
     {
         echo "language = \"$language\""
         echo
         echo "[keyboard]"
         # cz,us gets ["cz","us"]
-        echo "layouts = [\"$(sed 's/,/","/g' <<<"$layouts")\"]"
+        echo "layouts = [\"${layouts//,/$between}\"]"
         if [[ $layouts == *,* ]]; then echo 'options = "grp:shifts_toggle"'; fi
     } >"$new/etc/skel/.config/desktop/settings.toml"
 }
@@ -486,8 +527,8 @@ install_allpack() {
     DESTDIR=$new sh "$work/allpack.sh"
 }
 
-# as_user command...: as the first user, who may use sudo without a password
-# until the end of the installation.
+# as_user command...: as the first user. After allow_sudo, sudo doesn't ask for the
+# password, because nobody is there to type it. That always gets removed again.
 as_user() { in_new runuser -u "${users[0]}" -- env HOME="/home/${users[0]}" "$@"; }
 allow_sudo() {
     echo "${users[0]} ALL=(ALL:ALL) NOPASSWD: ALL" | install -m440 /dev/stdin "$temporary_rule"
@@ -495,7 +536,9 @@ allow_sudo() {
 
 turn_on_services() {
     title "Login screen and services"
+    allow_sudo
     as_user /usr/local/bin/rusty-lock-login on
+    rm -f "$temporary_rule"
     in_new systemctl enable NetworkManager.service bluetooth.service power-profiles-daemon.service \
         systemd-timesyncd.service systemd-boot-update.service fstrim.timer
     # The safe switch between two batteries, only for laptops where it works.
@@ -523,7 +566,8 @@ SigLevel = Required DatabaseOptional
 Server = https://cdn77.cachyos.org/repo/$arch/$repo
 Server = https://mirror.cachyos.org/repo/$arch/$repo
 END
-    in_new pacman -Sy
+    # Brings new keys, and takes back old ones.
+    in_new pacman -Sy --noconfirm --needed cachyos-keyring
 }
 
 # Everything that can be done now. The rest does eac-setup after the first start,
@@ -544,6 +588,7 @@ install_eac() {
     rm -rf "${new:?}$cache"
     in_new pacman -S --noconfirm --needed sbctl sbsigntools tpm2-tools \
         cachyos-eac-signing-key linux-cachyos-eac
+    write_eac_guide
 }
 
 write_eac_guide() {
@@ -598,6 +643,7 @@ END
 
 install_from_aur() {
     local name=$1 folder
+    allow_sudo
     folder=$(as_user mktemp -d /var/tmp/aur.XXXXXX)
     as_user git clone --depth 1 "https://aur.archlinux.org/$name.git" "$folder/$name"
     as_user sh -c "cd '$folder/$name' && makepkg -si --noconfirm --needed"
@@ -633,23 +679,18 @@ install_all() {
     title "Rusty Desktop"
     install_project rusty-desktop
     install_project rusty-lock
-    allow_sudo
     turn_on_services
     for app in "${apps[@]}"; do optional "$app" install_project "$app"; done
     optional Allpack install_allpack
     in_new update-desktop-database -q /usr/local/share/applications || true
 
     if [ -n "$want_steam" ]; then optional Steam install_steam; fi
-    if [ -n "$want_eac" ]; then
-        optional "Kernel for EAC v2" install_eac
-        write_eac_guide
-    fi
+    if [ -n "$want_eac" ]; then optional "Kernel for EAC v2" install_eac; fi
     if [ -n "$want_aur" ]; then
         for name in yay-bin claude-desktop grayjay-bin; do
             optional "$name (from the AUR)" install_from_aur "$name"
         done
     fi
-    rm -f "$temporary_rule"
     install -m600 "$log" "$new/var/log/arch-install.log"
     sync
 }
@@ -662,7 +703,7 @@ finish() {
         note "The reason is in /var/log/arch-install.log."
     fi
     note "Type reboot, and take the USB stick out when the screen turns black."
-    if [ -n "$want_eac" ]; then
+    if [ -e "$new/home/${users[0]}/Desktop/Easy Anti-Cheat.txt" ]; then
         note "For games with EAC v2, read \"Easy Anti-Cheat.txt\" on your desktop."
     fi
 }

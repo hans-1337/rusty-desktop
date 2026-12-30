@@ -248,7 +248,7 @@ def look_inside(pc):
         ("no passwords in the log", f"sudo grep -c {PASSWORD} /var/log/arch-install.log", "0"),
         ("libraries", "ldd /usr/local/bin/* /usr/local/lib/rusty-*/* 2>/dev/null | grep -c 'not found'", "0"),
         ("only Arch replaces Arch", "pacman -Sl cachyos | grep installed | cut -d' ' -f2 | xargs",
-         "cachyos-eac-signing-key linux-cachyos-eac"),
+         "cachyos-eac-signing-key cachyos-keyring linux-cachyos-eac"),
         ("nothing left over", "ls /var/tmp /var/cache | grep -cE 'aur|eac'", "0"),
         ("AUR", "pacman -Qmq | grep -v debug | xargs", None),
     ]:

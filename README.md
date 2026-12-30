@@ -75,6 +75,30 @@ None of them is needed, and other programs can have such a page too: it is one f
 [like this one](https://github.com/hans-1337/rzip/blob/main/share/rusty-desktop/apps/rzip.toml), in
 `share/rusty-desktop/apps`.
 
+## A whole new computer
+
+[arch.sh](arch.sh) installs Arch Linux together with Rusty Desktop, the login screen, all of my apps
+and the drivers. It needs a computer with UEFI and a cable or Wi-Fi.
+
+1. Save your files somewhere else. The root partition gets **erased**.
+2. Put the [Arch Linux image](https://archlinux.org/download/) on a USB stick, turn Secure Boot off
+   in the firmware settings (BIOS), and start the computer from the stick.
+3. For Wi-Fi, type `iwctl station wlan0 connect "Name of the Wi-Fi"`. A cable just works.
+4. Then:
+
+```bash
+curl -LO https://github.com/hans-1337/rusty-desktop/raw/main/arch.sh
+bash arch.sh
+```
+
+It asks for the partitions (boot, root with ext4, swap), the users and their passwords, the language
+and the keyboard. Nothing gets erased before you type `yes` at the end, unless you change the
+partitions yourself. Windows can stay on the same disk.
+
+If you want, it also installs Steam and the kernel for games with
+[Easy Anti-Cheat v2](https://wiki.cachyos.org/configuration/easy_anti_cheat/). That one needs a TPM 2.0
+and Secure Boot, so there are a few steps left to do afterwards. They are in a file on the new desktop.
+
 ## Install
 
 On an up-to-date Arch Linux, there is nothing to build. These libraries are needed:
