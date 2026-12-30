@@ -79,7 +79,7 @@ None of them is needed, and other programs can have such a page too: it is one f
 On an up-to-date Arch Linux, there is nothing to build. These libraries are needed:
 
 ```bash
-sudo pacman -S --needed libinput libdisplay-info seatd mesa libxkbcommon fontconfig xorg-xwayland
+sudo pacman -S --needed libinput libdisplay-info seatd mesa pixman libxkbcommon fontconfig xorg-xwayland
 ```
 
 These are for the taskbar and the Settings app. What is missing just doesn't show up:

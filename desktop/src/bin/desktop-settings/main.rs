@@ -385,6 +385,8 @@ pub struct Lists {
     pub defaults: Vec<(Purpose, String)>,
     pub startup: Vec<startup::Entry>,
     pub vpns: Vec<Vpn>,
+    /// Downloaded files that can be added.
+    pub vpn_files: Vec<PathBuf>,
     pub printers: Option<Printers>,
 }
 
@@ -399,7 +401,7 @@ pub enum Loaded {
     Lock(LockPicture),
     Defaults(Vec<(Purpose, String)>),
     Startup(Vec<startup::Entry>),
-    Vpns(Vec<Vpn>),
+    Vpns(Vec<Vpn>, Vec<PathBuf>),
     Hotspot(Hotspot),
     Printers(Printers),
     Packs(Vec<Pack>, Vec<String>, Vec<PathBuf>),
@@ -494,7 +496,7 @@ impl Settings {
             Loaded::Lock(picture) => self.lock_pictures.loaded(picture),
             Loaded::Defaults(defaults) => self.lists.defaults = defaults,
             Loaded::Startup(startup) => self.lists.startup = startup,
-            Loaded::Vpns(vpns) => self.lists.vpns = vpns,
+            Loaded::Vpns(vpns, files) => (self.lists.vpns, self.lists.vpn_files) = (vpns, files),
             Loaded::Hotspot(mut hotspot) => {
                 // It didn't start: what the user typed stays.
                 if let Some(typed) = self.hotspot.take().filter(|_| !hotspot.saved) {

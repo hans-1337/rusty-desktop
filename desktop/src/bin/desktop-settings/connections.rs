@@ -6,6 +6,7 @@ use std::thread;
 
 use desktop::{
     canvas::Rect,
+    files::file_name,
     lang::t,
     system::{
         hotspot, packages, printers,
@@ -22,7 +23,7 @@ impl Settings {
         let (sender, page) = (self.sender.clone(), self.page);
         thread::spawn(move || {
             let _ = sender.send(match page {
-                Page::Vpn => Loaded::Vpns(vpn::read()),
+                Page::Vpn => Loaded::Vpns(vpn::read(), vpn::downloads()),
                 Page::Printers => Loaded::Printers(printers::read()),
                 _ => Loaded::Hotspot(hotspot::read()),
             });
@@ -172,7 +173,18 @@ impl Settings {
             rows.text(ui, text);
         }
         rows.title(ui, t("Add a VPN", "Přidat VPN"));
-        let text = t("File", "Soubor");
+        let mut chosen = None;
+        for file in &self.lists.vpn_files {
+            let help = t("From your downloads", "Ze stažených souborů");
+            if rows.button(ui, &file_name(file), help, t("Add", "Přidat")) && free {
+                chosen = Some(file.clone());
+            }
+        }
+        if let Some(file) = chosen {
+            self.change(t("Adding…", "Přidávám…"), move || vpn::import(&file));
+            ui.memory.again = true;
+        }
+        let text = t("Another file", "Jiný soubor");
         let help = t(
             ".conf or .ovpn, press Enter to add it",
             ".conf nebo .ovpn, přidáte klávesou Enter",

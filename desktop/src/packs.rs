@@ -14,7 +14,7 @@ use tiny_skia::{ColorU8, Pixmap};
 
 use crate::{
     config::data_home,
-    files::{file_name, move_to_trash, read_small, user_folder},
+    files::{file_name, move_to_trash, newest, read_small, user_folder},
     icon_theme, icons, ini,
     lang::t,
     system::{output, run},
@@ -186,14 +186,8 @@ fn is_archive(path: &Path) -> bool {
 
 /// Files in the folder for downloads that could be a pack, the newest first.
 pub fn downloads() -> Vec<PathBuf> {
-    let files = fs::read_dir(user_folder("DOWNLOAD", "Downloads"));
-    let mut files: Vec<_> = (files.into_iter().flatten().flatten())
-        .map(|file| file.path())
-        .filter(|path| path.is_file() && (is_font(path) || is_archive(path)))
-        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
-        .collect();
-    files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-    files.into_iter().map(|(_, path)| path).take(6).collect()
+    let fits = |path: &Path| is_font(path) || is_archive(path);
+    newest(&user_folder("DOWNLOAD", "Downloads"), 6, fits)
 }
 
 /// Returns what was installed, to tell the user.

@@ -74,6 +74,8 @@ put 644 data/system_actions.ron "$data/com.system76.CosmicSettings.Shortcuts/v1/
 put 644 data/tiling-exceptions.ron \
     "$data/com.system76.CosmicSettings.WindowRules/v1/tiling_exception_defaults"
 put 644 LICENSE "$target/share/rusty-desktop/LICENSE"
+put 644 session/rusty-desktop-mimeapps.list \
+    "$target/share/rusty-desktop/applications/rusty-desktop-mimeapps.list"
 put 755 session/rusty-desktop "${files[0]}"
 put 644 session/rusty-desktop.target "${files[1]}"
 put 644 desktop/icons/desktop-settings.svg "${files[2]}"

@@ -219,7 +219,10 @@ pub fn init_backend(
         backend,
         output: output.clone(),
         damage_tracker: OutputDamageTracker::from_output(&output),
-        screen_filter_state: ScreenFilterStorage::default(),
+        screen_filter_state: ScreenFilterStorage {
+            filter: state.common.config.dynamic_conf.screen_filter().clone(),
+            state: None,
+        },
     });
 
     state

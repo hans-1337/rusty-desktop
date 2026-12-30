@@ -1,0 +1,6 @@
+# Which app opens what, as long as nobody chooses another one in the settings.
+# Without this, the first app in the alphabet wins, so folders could open in a
+# code editor. The first one of each line that is installed gets it.
+[Default Applications]
+inode/directory=rexplorer.desktop;org.kde.dolphin.desktop;org.gnome.Nautilus.desktop;thunar.desktop;nemo.desktop;pcmanfm-qt.desktop;pcmanfm.desktop
+application/zip=rzip.desktop;org.kde.ark.desktop;org.gnome.FileRoller.desktop

@@ -4,12 +4,15 @@
 
 use std::{
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use super::{network::fields, output, run};
-use crate::lang::t;
+use crate::{
+    files::{newest, read_small, user_folder},
+    lang::t,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vpn {
@@ -75,6 +78,23 @@ pub fn switch(id: &str, on: bool, password: &str) -> Result<(), String> {
     Err(text.lines().next().unwrap_or("nmcli").into())
 }
 
+/// Files in the folder for downloads that look like a VPN, the newest first.
+pub fn downloads() -> Vec<PathBuf> {
+    newest(&user_folder("DOWNLOAD", "Downloads"), 4, is_vpn)
+}
+
+fn is_vpn(path: &Path) -> bool {
+    match path.extension().and_then(|end| end.to_str()) {
+        Some("ovpn") => true,
+        // Many other programs have files with this ending.
+        Some("conf") => read_small(path).is_ok_and(|data| {
+            let text = String::from_utf8_lossy(&data);
+            text.lines().any(|line| line.trim() == "[Interface]")
+        }),
+        _ => false,
+    }
+}
+
 /// From a file that a company or a VPN service gives out.
 pub fn import(file: &Path) -> Result<(), String> {
     let end = file
@@ -131,6 +151,21 @@ pub fn remove(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_vpn_files_are_offered() {
+        let folder = std::env::temp_dir().join(format!("vpn-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, text: &str| {
+            std::fs::write(folder.join(name), text).unwrap();
+            is_vpn(&folder.join(name))
+        };
+        assert!(file("work.conf", "# mine\n[Interface]\nPrivateKey = x"));
+        assert!(file("home.ovpn", "client"));
+        assert!(!file("nginx.conf", "server {}") && !file("notes.txt", "[Interface]"));
+        assert_eq!(newest(&folder, 4, is_vpn).len(), 2);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn only_vpns_are_listed() {

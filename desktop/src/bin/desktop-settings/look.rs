@@ -24,7 +24,9 @@ impl Settings {
             look.dark = mode == 0;
         }
         let row = rows.row(ui, t("Accent color", "Barva zvýraznění"), "", 392.0);
-        for (index, accent) in ACCENTS.iter().enumerate() {
+        // In a narrow window, the field needs the place of the last ones.
+        let room = ((row.w - 104.0 - 6.0) / 28.0).max(0.0) as usize;
+        for (index, accent) in ACCENTS.iter().take(room).enumerate() {
             let place = Rect::new(
                 row.x + index as f32 * 28.0,
                 row.middle().1 - 11.0,

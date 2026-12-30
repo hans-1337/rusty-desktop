@@ -75,6 +75,18 @@ impl Entry {
     }
 }
 
+/// The files in a folder that fit, the newest first.
+pub fn newest(folder: &Path, most: usize, fits: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut files: Vec<_> = files
+        .map(|file| file.path())
+        .filter(|path| path.is_file() && fits(path))
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .collect();
+    files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    files.into_iter().map(|(_, path)| path).take(most).collect()
+}
+
 /// Like `fs::read`, but only for normal files of a sensible size. A pack from the
 /// internet can have a link to something like /dev/zero, which never ends.
 pub fn read_small(path: &Path) -> std::io::Result<Vec<u8>> {

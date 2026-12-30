@@ -112,7 +112,14 @@ pub fn read() -> Vec<(Purpose, String)> {
         let id = answer.trim().trim_end_matches(".desktop").to_string();
         (purpose, id)
     };
-    Purpose::ALL.map(ask).to_vec()
+    // Each question takes a fifth of a second, so all of them are asked at once.
+    std::thread::scope(|scope| {
+        let threads = Purpose::ALL.map(|purpose| scope.spawn(move || ask(purpose)));
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join())
+            .collect()
+    })
 }
 
 fn file() -> PathBuf {
