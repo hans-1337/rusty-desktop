@@ -10,7 +10,7 @@ use crate::{
     config::{CompOutputConfig, Config, ScreenFilter},
     dbus::DBusState,
     input::{PointerFocusState, gestures::GestureState},
-    shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState},
+    shell::{CosmicSurface, OutputId, SeatExt, Shell, grabs::SeatMoveGrabState},
     utils::prelude::OutputExt,
     wayland::{
         handlers::{data_device::get_dnd_icon, image_copy_capture::SessionHolder},
@@ -620,6 +620,7 @@ impl LockedBackend<'_> {
 
         loop_handle.insert_idle(move |state| {
             state.update_inhibitor_locks();
+            state.common.use_main_output();
             state.common.update_xwayland_settings();
             state.common.update_xwayland_primary_output();
         });
@@ -1075,7 +1076,9 @@ impl Common {
 
         // layer surfaces
         for o in shell.outputs() {
-            let namespace = shell.workspaces.active_num(o).1;
+            // The same as when they are drawn. Otherwise, those on the second monitor
+            // count as hidden and may only draw once a second.
+            let namespace = OutputId::namespace(o, shell.workspaces.active_num(o).1);
             let map = smithay::desktop::layer_map_for_output(o);
             for layer_surface in map.layers() {
                 layer_surface.with_surfaces(processor(Some(namespace)));

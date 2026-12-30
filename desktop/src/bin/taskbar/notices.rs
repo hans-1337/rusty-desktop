@@ -475,8 +475,7 @@ impl Taskbar {
     }
 
     fn open_notice_window(&mut self) {
-        // On the screen that was used last.
-        let Some(bar) = self.bars.get(self.last_bar).or(self.bars.first()) else {
+        let Some(bar) = self.bars.get(self.bar_in_use()) else {
             return;
         };
         let (output, scale) = (bar.output.clone(), bar.view.scale);

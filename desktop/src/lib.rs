@@ -47,6 +47,7 @@ pub mod menus;
 pub mod modules;
 pub mod packs;
 pub mod panels;
+pub mod places;
 pub mod recent;
 pub mod shortcuts;
 pub mod sounds;

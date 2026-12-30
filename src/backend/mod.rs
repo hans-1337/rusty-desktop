@@ -46,14 +46,15 @@ pub fn init_backend_auto(
     };
 
     if res.is_ok() {
-        let output = state
-            .common
-            .shell
-            .read()
-            .outputs()
-            .next()
-            .with_context(|| "Backend initialized without output")
-            .cloned()?;
+        // The mouse starts on the main monitor, and so do the first windows.
+        let output = {
+            let shell = state.common.shell.read();
+            let name = state.common.config.cosmic_conf.main_output.as_deref();
+            crate::xwayland::main_output(name, shell.outputs())
+                .or_else(|| shell.outputs().next())
+                .with_context(|| "Backend initialized without output")?
+                .clone()
+        };
         let initial_seat = crate::shell::create_seat(
             dh,
             &mut state.common.seat_state,

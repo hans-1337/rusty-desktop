@@ -6,7 +6,8 @@ use crate::{
     state::{BackendData, State},
     utils::prelude::OutputExt,
     wayland::protocols::{
-        output_configuration::OutputConfigurationState, workspace::WorkspaceUpdateGuard,
+        output_configuration::{OutputConfigurationHandler, OutputConfigurationState},
+        workspace::WorkspaceUpdateGuard,
     },
 };
 use anyhow::Context;
@@ -1009,6 +1010,18 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                     if let Err(err) = state.backend.update_screen_filter(&filter) {
                         warn!(?err, "Failed to apply the night light");
                     }
+                }
+            }
+            "main_output" => {
+                let new = get_config::<Option<String>>(&config, "main_output");
+                if new != state.common.config.cosmic_conf.main_output {
+                    state.common.config.cosmic_conf.main_output = new;
+                    let outputs: Vec<_> =
+                        state.common.output_configuration_state.outputs().collect();
+                    let name = state.common.config.cosmic_conf.main_output.as_deref();
+                    let main = crate::xwayland::main_or_first(name, &outputs).cloned();
+                    OutputConfigurationHandler::request_xwayland_primary(state, main);
+                    state.common.update_xwayland_settings();
                 }
             }
             "animations" => {

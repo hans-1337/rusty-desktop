@@ -297,6 +297,11 @@ impl Settings {
             rows.select(ui, text, &labels, &mut displays.selected);
         }
         let selected = displays.selected;
+        // Only one that is in use already, not one that is still to be applied.
+        if count > 1 && displays.now.get(selected).is_some_and(|now| now.enabled) {
+            let name = &displays.draft[selected].name;
+            main_display(ui, rows, name, &mut self.config.displays.main);
+        }
         let enabled = displays
             .draft
             .iter()
@@ -430,7 +435,12 @@ impl Settings {
             ui.highlight(card, radius, drag.response);
             let mode = screen.mode();
             let line = |y: f32| Rect::new(card.x + 6.0, middle(card) + y, card.w - 12.0, 20.0);
-            ui.text(line(-20.0), Align::Center, ui.bold(TEXT), &screen.name);
+            let is_main = many && screen.name == self.config.displays.main;
+            let name = match is_main {
+                true => format!("★ {}", screen.name),
+                false => screen.name.clone(),
+            };
+            ui.text(line(-20.0), Align::Center, ui.bold(TEXT), &name);
             let size = format!("{} × {}", mode.width, mode.height);
             ui.text(line(0.0), Align::Center, ui.dim(SMALL), &size);
         }
@@ -477,6 +487,19 @@ impl Settings {
 
 fn middle(area: Rect) -> f32 {
     area.middle().1
+}
+
+/// Used right away: it can't make the picture go away.
+fn main_display(ui: &mut Ui, rows: &mut Rows, name: &str, main: &mut String) {
+    let text = t("Main display", "Hlavní obrazovka");
+    let help = t(
+        "Icons, widgets, Start, notifications and new games open here",
+        "Tady jsou ikony, widgety, Start, oznámení a nové hry",
+    );
+    let mut on = main == name;
+    if rows.switch(ui, text, help, &mut on) {
+        *main = if on { name.into() } else { String::new() };
+    }
 }
 
 fn screen_options(ui: &mut Ui, rows: &mut Rows, screen: &mut Screen) {

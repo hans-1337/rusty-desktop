@@ -96,18 +96,22 @@ impl Taskbar {
         }
         let config = &self.config.widgets;
         let wanted: &[Widget] = if config.on { &config.items } else { &[] };
-        let icons = self.icons.window.as_ref().map(|window| &window.layer);
-        // Below the icons, the mouse couldn't reach them.
-        let fresh = self.widgets.above.as_ref() == icons;
+        let Some(main) = self.main_bar().map(|bar| self.bars[bar].output.clone()) else {
+            return;
+        };
+        let mut icons = self.icons.windows.iter();
+        let icons = icons.find(|window| window.output == main);
+        let icons = icons.map(|window| &window.layer);
+        // Below the icons, the mouse couldn't reach them. And they are on the
+        // main monitor, whichever that is now.
+        let fresh = self.widgets.above.as_ref() == icons
+            && (self.widgets.windows.iter()).all(|window| window.output == main);
         let same = fresh
             && wanted.len() == self.widgets.windows.len()
             && (self.widgets.windows.iter())
                 .zip(wanted)
                 .all(|(window, widget)| window.widget == *widget);
         if same {
-            return;
-        }
-        if self.bars.is_empty() {
             return;
         }
         let wanted = wanted.to_vec();
@@ -126,15 +130,15 @@ impl Taskbar {
         } else {
             self.widgets.windows.clear();
             for widget in wanted {
-                self.open_widget(widget);
+                self.open_widget(widget, main.clone());
             }
         }
         self.widgets.above = icons;
         self.measure();
     }
 
-    fn open_widget(&mut self, widget: Widget) {
-        let (output, scale) = (self.bars[0].output.clone(), self.bars[0].view.scale);
+    fn open_widget(&mut self, widget: Widget, output: WlOutput) {
+        let scale = self.scale_of(&output) as f32;
         let layer = self.create_layer(&output, Layer::Bottom, "widget");
         layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);

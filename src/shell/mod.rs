@@ -1598,7 +1598,14 @@ utils::id_gen!(next_output_id, OUTPUT_ID, OUTPUT_IDS);
 pub struct OutputId(usize);
 
 impl OutputId {
-    pub fn namespace_for_workspace(&self, idx: usize) -> usize {
+    /// Tells apart what is drawn on many outputs and workspaces, like layers.
+    pub fn namespace(output: &Output, workspace_idx: usize) -> usize {
+        (output.user_data().get::<OutputId>()).map_or(workspace_idx, |id| {
+            id.namespace_for_workspace(workspace_idx)
+        })
+    }
+
+    fn namespace_for_workspace(&self, idx: usize) -> usize {
         self.0 | (idx << (usize::BITS / 2))
     }
 }
@@ -5642,4 +5649,32 @@ pub fn check_grab_preconditions(
     }
 
     Some(start_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::output::{PhysicalProperties, Subpixel};
+
+    #[test]
+    fn layers_of_two_outputs_are_told_apart() {
+        let properties = || PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+        };
+        let outputs = ["DP-1", "DP-2"].map(|name| {
+            let output = Output::new(name.into(), properties());
+            let id = OutputId(next_output_id());
+            output.user_data().insert_if_missing_threadsafe(|| id);
+            output
+        });
+        let all: Vec<usize> = (outputs.iter())
+            .flat_map(|output| [0, 1].map(|workspace| OutputId::namespace(output, workspace)))
+            .collect();
+        let different: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(different.len(), all.len());
+    }
 }

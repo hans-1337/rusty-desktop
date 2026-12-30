@@ -7,6 +7,8 @@
 //! - `start.rs`: the Start menu
 //! - `popups.rs`: the other small windows, such as volume or calendar
 //! - `desktop_icons.rs`: the files and folders on the desktop
+//! - `icon_screens.rs`: the same on many monitors, and dragging between them
+//! - `screens.rs`: which monitor is the main one
 //! - `desktop_menu.rs`: the menu of a right click on the desktop
 //! - `trust.rs`: asks before a file on the desktop starts something
 //! - `widgets.rs`: clocks and such on the wallpaper
@@ -32,6 +34,7 @@ mod copying;
 mod desktop_icons;
 mod desktop_menu;
 mod handlers;
+mod icon_screens;
 mod idle;
 mod moving;
 mod notices;
@@ -39,6 +42,7 @@ mod osd;
 mod overview;
 mod popups;
 mod programs;
+mod screens;
 mod screenshot;
 mod start;
 mod trust;
@@ -473,7 +477,8 @@ enum Target {
     Popup,
     Flyout,
     Notices,
-    Icons,
+    /// The icons on one of the monitors.
+    Icons(usize),
     Osd,
     Widget(usize),
     Shot(usize),
@@ -527,13 +532,13 @@ impl Taskbar {
             Target::Popup,
             Target::Flyout,
             Target::Notices,
-            Target::Icons,
             Target::Osd,
             Target::Overview,
         ]);
         let widgets = (0..self.widgets.windows.len()).map(Target::Widget);
         let shots = (0..self.shots.windows.len()).map(Target::Shot);
-        let targets = targets.chain(widgets).chain(shots);
+        let icons = (0..self.icons.windows.len()).map(Target::Icons);
+        let targets = targets.chain(icons).chain(widgets).chain(shots);
         for target in targets {
             let ready = |view: &mut View| view.needs_draw && !view.waiting;
             if self.view(target).is_some_and(ready) {
@@ -553,7 +558,7 @@ impl Taskbar {
         if let Some(window) = &mut self.notice_window {
             window.view.needs_draw = true;
         }
-        if let Some(window) = &mut self.icons.window {
+        for window in &mut self.icons.windows {
             window.view.needs_draw = true;
         }
         for window in &mut self.widgets.windows {
@@ -572,7 +577,7 @@ impl Taskbar {
             Target::Popup => Some(&mut self.popup.as_mut()?.view),
             Target::Flyout => Some(&mut self.flyout.as_mut()?.view),
             Target::Notices => Some(&mut self.notice_window.as_mut()?.view),
-            Target::Icons => Some(&mut self.icons.window.as_mut()?.view),
+            Target::Icons(index) => Some(&mut self.icons.windows.get_mut(index)?.view),
             Target::Osd => Some(&mut self.osd.window.as_mut()?.view),
             Target::Widget(index) => Some(&mut self.widgets.windows.get_mut(index)?.view),
             Target::Shot(index) => Some(&mut self.shots.windows.get_mut(index)?.view),
@@ -618,7 +623,7 @@ impl Taskbar {
                 }
                 (Target::Popup | Target::Flyout, None) => {}
                 (Target::Notices, _) => panel = self.draw_notices(&mut ui),
-                (Target::Icons, _) => self.draw_icons(&mut ui),
+                (Target::Icons(index), _) => self.draw_icons(&mut ui, index),
                 (Target::Osd, _) => self.draw_osd(&mut ui),
                 (Target::Widget(index), _) => self.draw_widget(&mut ui, index),
                 (Target::Shot(index), _) => self.draw_screenshot(&mut ui, index),
@@ -677,7 +682,7 @@ impl Taskbar {
                 None => return,
             },
             // All of it reacts, also between the icons.
-            Target::Icons
+            Target::Icons(_)
             | Target::Osd
             | Target::Widget(_)
             | Target::Shot(_)
@@ -711,7 +716,7 @@ impl Taskbar {
             let surface = window.layer.wl_surface();
             window.view.show(&mut self.pool, &self.qh, surface);
         }
-        if let Some(window) = &mut self.icons.window {
+        for window in &mut self.icons.windows {
             let surface = window.layer.wl_surface();
             window.view.show(&mut self.pool, &self.qh, surface);
         }
@@ -1039,7 +1044,7 @@ impl Taskbar {
     fn command(&mut self, command: &str) {
         match command {
             "start" => {
-                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                let bar = self.bar_in_use();
                 self.toggle_start(bar, Rect::new(6.0, 0.0, 40.0, 40.0));
             }
             "next-layout" => {
@@ -1048,7 +1053,7 @@ impl Taskbar {
             }
             "notifications" if !self.is_built_in(Module::Notifications) => {}
             "notifications" => {
-                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                let bar = self.bar_in_use();
                 self.unhide(bar);
                 let bell = self.config.taskbar.find(Item::Notifications);
                 let area = match bell.filter(|_| self.is_built_in(Module::Taskbar)) {
@@ -1064,7 +1069,7 @@ impl Taskbar {
             "show-desktop" => self.show_desktop(),
             "overview" => self.toggle_overview(),
             "clipboard" => {
-                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                let bar = self.bar_in_use();
                 self.unhide(bar);
                 // At the end of the bar, like the notifications.
                 let size = self.bars.get(bar).map_or((0.0, 0.0), |bar| bar.view.size);
@@ -1125,7 +1130,7 @@ impl Taskbar {
             bar.layer.commit();
         }
         // They open again in the right place.
-        self.icons.window = None;
+        self.icons.close_windows();
         self.notice_window = None;
         self.notices_changed();
     }
@@ -1475,6 +1480,10 @@ impl Taskbar {
     /// Opens the menu of the desktop at the mouse.
     fn open_desktop_menu(&mut self, layer: &LayerSurface, (x, y): (f32, f32)) {
         self.icons.menu_at = (x, y);
+        let mut windows = self.icons.windows.iter();
+        if let Some(window) = windows.position(|window| window.layer == *layer) {
+            self.icons.in_use = window;
+        }
         let height = self.desktop_menu_height();
         if self.config.desktop_menu.on && height > 0.0 {
             let mouse = Rect::new(x, y, 1.0, 1.0);
@@ -1490,12 +1499,11 @@ impl Taskbar {
         };
         let wallpapers = self.wallpapers.iter();
         let mut parents = wallpapers.map(|parent| (&parent.layer, &parent.output));
-        let icons = self.icons.window.as_ref();
-        let icons = icons.map(|parent| (&parent.layer, &parent.output));
+        let mut icons = (self.icons.windows.iter()).map(|it| (&it.layer, &it.output));
         let mut widgets = (self.widgets.windows.iter()).map(|it| (&it.layer, &it.output));
         let parent = (parents.find(|(parent, _)| *parent == layer))
             .or_else(|| widgets.find(|(parent, _)| *parent == layer))
-            .or(icons);
+            .or_else(|| icons.find(|(parent, _)| *parent == layer));
         let Some((_, output)) = parent else {
             return;
         };

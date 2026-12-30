@@ -27,18 +27,18 @@ fn mark(path: &Path, app: &App) -> String {
 }
 
 impl Taskbar {
-    /// `area` is where the question can open, on the desktop.
-    pub fn open_entry(&mut self, entry: &Entry, area: Rect) {
+    /// `area` is where the question can open, in this window with icons.
+    pub fn open_entry(&mut self, entry: &Entry, window: usize, area: Rect) {
         if let Some(app) = &entry.app
             && !apps::is_installed(&entry.path)
             && !(self.config.desktop_icons.trusted).contains(&mark(&entry.path, app))
         {
             let question = Popup::Trust(entry.path.clone());
-            if self.icons.window.is_some() {
-                return self.open_on_icons(question, 230.0, area);
+            if !self.icons.windows.is_empty() {
+                return self.open_on_icons(question, window, 230.0, area);
             }
             // There are no icons on the desktop, it came from the Start menu.
-            let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+            let bar = self.bar_in_use();
             return self.toggle(question, bar, area);
         }
         entry.open(&self.config.modules);

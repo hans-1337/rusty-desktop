@@ -211,7 +211,8 @@ impl Taskbar {
                 Some(Recent::File(entry)) => {
                     let entry = entry.clone();
                     self.close_popup();
-                    self.open_entry(&entry, Rect::new(40.0, 40.0, 1.0, 1.0));
+                    let area = Rect::new(40.0, 40.0, 1.0, 1.0);
+                    self.open_entry(&entry, self.main_icon_window(), area);
                 }
                 None => {}
             }

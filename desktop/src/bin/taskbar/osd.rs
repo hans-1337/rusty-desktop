@@ -76,7 +76,7 @@ impl Taskbar {
     }
 
     fn show_change(&mut self, change: Change) {
-        let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+        let bar = self.bar_in_use();
         let Some(bar) = self.bars.get(bar) else {
             return;
         };

@@ -902,11 +902,7 @@ where
                 })
                 .unwrap_or([0; 4]);
 
-                let namespace = output
-                    .user_data()
-                    .get::<OutputId>()
-                    .map(|id| id.namespace_for_workspace(workspace_idx))
-                    .unwrap_or(workspace_idx);
+                let namespace = OutputId::namespace(output, workspace_idx);
 
                 push_render_elements_from_surface_tree(
                     renderer,
@@ -952,11 +948,7 @@ where
                 })
                 .unwrap_or([0; 4]);
 
-                let namespace = output
-                    .user_data()
-                    .get::<OutputId>()
-                    .map(|id| id.namespace_for_workspace(workspace_idx))
-                    .unwrap_or(workspace_idx);
+                let namespace = OutputId::namespace(output, workspace_idx);
 
                 push_render_elements_from_surface_tree(
                     renderer,

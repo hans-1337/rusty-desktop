@@ -17,7 +17,7 @@ use crate::{
     utils::prelude::*,
     wayland::handlers::xdg_activation::ActivationContext,
 };
-use cosmic_comp_config::{EavesdroppingKeyboardMode, XwaylandDescaling};
+use cosmic_comp_config::{EavesdroppingKeyboardMode, XwaylandDescaling, output::comp::OutputState};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -35,6 +35,7 @@ use smithay::{
     },
     desktop::space::SpaceElement,
     input::{keyboard::ModifiersState, pointer::CursorIcon, tablet::TabletSeatTrait},
+    output::Output,
     reexports::{wayland_server::Client, x11rb::protocol::xproto::Window as X11Window},
     utils::{
         Buffer as BufferCoords, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform,
@@ -753,6 +754,20 @@ impl Common {
         }
     }
 
+    /// The main monitor from the settings is the primary one for X11. Without
+    /// that setting, everything stays as it was.
+    pub fn use_main_output(&self) {
+        let outputs = self.output_configuration_state.outputs();
+        let outputs: Vec<_> = outputs.collect();
+        let name = self.config.cosmic_conf.main_output.as_deref();
+        let Some(main) = name.and_then(|_| main_or_first(name, &outputs)) else {
+            return;
+        };
+        for output in &outputs {
+            output.config_mut().xwayland_primary = output == main;
+        }
+    }
+
     pub fn update_xwayland_primary_output(&mut self) {
         let mut xwayland_primary_output = None;
         for output in self.output_configuration_state.outputs() {
@@ -772,6 +787,24 @@ impl Common {
 
         self.output_configuration_state.update();
     }
+}
+
+/// The output with the name from the settings, if it is in use.
+pub fn main_output<'a>(
+    name: Option<&str>,
+    mut outputs: impl Iterator<Item = &'a Output>,
+) -> Option<&'a Output> {
+    let name = name?;
+    outputs.find(|output| output.name() == name && output.config().enabled == OutputState::Enabled)
+}
+
+/// The same, or else the one on the left, like in the taskbar.
+pub fn main_or_first<'a>(name: Option<&str>, outputs: &'a [Output]) -> Option<&'a Output> {
+    main_output(name, outputs.iter()).or_else(|| {
+        (outputs.iter())
+            .filter(|output| output.config().enabled == OutputState::Enabled)
+            .min_by_key(|output| output.config().position)
+    })
 }
 
 impl XwmHandler for State {
@@ -1359,5 +1392,51 @@ impl XwmHandler for State {
     fn disconnected(&mut self, _xwm: XwmId) {
         let xwayland_state = self.common.xwayland_state.as_mut().unwrap();
         xwayland_state.xwm = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic_comp_config::output::comp::OutputConfig;
+    use smithay::output::{PhysicalProperties, Subpixel};
+    use std::cell::RefCell;
+
+    fn output(name: &str, enabled: OutputState) -> Output {
+        let properties = PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+        };
+        let output = Output::new(name.into(), properties);
+        let config = OutputConfig {
+            enabled,
+            ..Default::default()
+        };
+        output
+            .user_data()
+            .insert_if_missing(|| RefCell::new(config));
+        output
+    }
+
+    #[test]
+    fn the_main_output_has_to_be_in_use() {
+        let outputs = [
+            output("DP-1", OutputState::Enabled),
+            output("DP-2", OutputState::Enabled),
+            output("DP-3", OutputState::Disabled),
+        ];
+        let find = |name| main_output(name, outputs.iter());
+        assert_eq!(find(Some("DP-2")), Some(&outputs[1]));
+        assert_eq!(find(Some("DP-3")), None);
+        assert_eq!(find(Some("HDMI-A-1")), None);
+        assert_eq!(find(None), None);
+        // DP-1 is on the right of DP-2.
+        outputs[0].config_mut().position = (1920, 0);
+        assert_eq!(main_or_first(Some("DP-1"), &outputs), Some(&outputs[0]));
+        assert_eq!(main_or_first(Some("DP-3"), &outputs), Some(&outputs[1]));
+        assert_eq!(main_or_first(None, &outputs), Some(&outputs[1]));
     }
 }

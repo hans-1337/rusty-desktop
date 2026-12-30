@@ -160,6 +160,9 @@ pub struct CosmicCompConfig {
     pub animations: AnimationConfig,
     /// How warm the colors of the screen are, in percent.
     pub night_light: u32,
+    /// The connector of the main monitor, like "DP-1". It is also the one that
+    /// games and other X11 apps take for theirs.
+    pub main_output: Option<String>,
 }
 
 impl Default for CosmicCompConfig {
@@ -204,6 +207,7 @@ impl Default for CosmicCompConfig {
             decoration_preference: DecorationPreference::default(),
             animations: AnimationConfig::default(),
             night_light: 0,
+            main_output: None,
         }
     }
 }

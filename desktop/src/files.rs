@@ -24,7 +24,7 @@ use rustix::{
 
 use crate::{
     apps::{self, App, start_command_in},
-    config::{self, Modules, config_home},
+    config::{Modules, config_home},
     lang::t,
     modules::Module,
     system::notifications,
@@ -554,33 +554,6 @@ pub fn unescaped(text: &str) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(path))
 }
 
-// Places on the screen
-
-/// The column and the row of an icon.
-pub type Place = (usize, usize);
-/// Where the user put the icons, by the name of the file.
-pub type Places = HashMap<String, Place>;
-
-/// Everything the user didn't put somewhere fills the free places, column by
-/// column from the top left.
-pub fn arrange(names: &[String], places: &Places, (columns, rows): Place) -> Vec<Place> {
-    let mut used = Vec::new();
-    let mut result: Vec<Option<Place>> = Vec::new();
-    for name in names {
-        let place = (places.get(name).copied())
-            // The screen may be smaller now.
-            .filter(|place| place.0 < columns && place.1 < rows && !used.contains(place));
-        used.extend(place);
-        result.push(place);
-    }
-    let mut free = (0..)
-        .map(|index| (index / rows.max(1), index % rows.max(1)))
-        .filter(|place| !used.contains(place));
-    (result.into_iter())
-        .map(|place| place.or_else(|| free.next()).unwrap_or_default())
-        .collect()
-}
-
 /// For what isn't a setting: nobody wants to edit that by hand.
 pub fn state_folder() -> PathBuf {
     env::var_os("XDG_STATE_HOME")
@@ -588,24 +561,6 @@ pub fn state_folder() -> PathBuf {
         .filter(|folder| folder.is_absolute())
         .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(".local/state"))
         .join("desktop")
-}
-
-fn places_file() -> PathBuf {
-    state_folder().join("icons.json")
-}
-
-pub fn load_places() -> Places {
-    let text = fs::read_to_string(places_file()).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-pub fn save_places(places: &Places) {
-    let result = serde_json::to_string(places)
-        .map_err(io::Error::other)
-        .and_then(|text| config::write(&places_file(), &text));
-    if let Err(err) = result {
-        eprintln!("Couldn't save where the icons are: {err}");
-    }
 }
 
 #[cfg(test)]
@@ -630,29 +585,6 @@ mod tests {
         assert_eq!(find("XDG_DESKTOP_DIR=\"/data/d\""), Some("/data/d".into()));
         assert_eq!(find("XDG_DESKTOP_DIR=\"$HOME/\""), None);
         assert_eq!(find("XDG_MUSIC_DIR=\"$HOME/Music\""), None);
-    }
-
-    #[test]
-    fn icons_fill_the_columns() {
-        let names = ["a", "b", "c", "d"].map(String::from);
-        let grid = (3, 2);
-        let none = Places::new();
-        assert_eq!(
-            arrange(&names, &none, grid),
-            [(0, 0), (0, 1), (1, 0), (1, 1)]
-        );
-        let places = Places::from([("c".into(), (0, 0)), ("a".into(), (9, 9))]);
-        assert_eq!(
-            arrange(&names, &places, grid),
-            [(0, 1), (1, 0), (0, 0), (1, 1)]
-        );
-        // Two files can't be in one place.
-        let places = Places::from([("a".into(), (2, 1)), ("b".into(), (2, 1))]);
-        let all = arrange(&names, &places, grid);
-        assert_eq!(all[..2], [(2, 1), (0, 0)]);
-        // More files than places.
-        assert_eq!(arrange(&names, &none, (1, 1)).last(), Some(&(3, 0)));
-        arrange(&names, &none, (0, 0));
     }
 
     #[test]

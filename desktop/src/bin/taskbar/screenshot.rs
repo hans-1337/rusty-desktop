@@ -147,12 +147,12 @@ impl Taskbar {
         });
     }
 
-    /// Where the window in use is, or else the taskbar that was used last.
+    /// Where the window in use is, or else the main monitor.
     pub fn active_output(&self) -> Option<WlOutput> {
         let mut windows = self.windows.toplevels();
         let active = windows.find(|window| window.state.contains(&WindowState::Activated));
         let output = active.and_then(|window| window.geometry.keys().next().cloned());
-        let bar = self.bars.get(self.last_bar).or(self.bars.first());
+        let bar = self.bars.get(self.bar_in_use());
         output.or(bar.map(|bar| bar.output.clone()))
     }
 

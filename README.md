@@ -38,6 +38,9 @@ replaced by another program.
 - **Screenshots** like on Windows: a part, a window or the whole screen, with a delay, to the clipboard or
   to a file
 - **Right-click menu** of the desktop, where you choose what is in it: also your own commands
+- **Several monitors**: drag icons from one to another, and choose the main one in Settings → Displays.
+  Icons, widgets, Start, notifications and games open there. If a monitor is off for a while, its icons
+  wait on the main one and go back afterwards.
 - **Windows** with Windows 11 style title bars. Win + arrow keys snap them to halves and corners.
 - **Status icons**: volume and microphone, Wi-Fi, Bluetooth, keyboard layout, battery and performance,
   background apps such as Steam or Discord

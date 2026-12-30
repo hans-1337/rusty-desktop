@@ -24,6 +24,7 @@ pub struct Config {
     pub look: Look,
     pub evening: Evening,
     pub animations: Animations,
+    pub displays: Displays,
     pub taskbar: Taskbar,
     pub start: Start,
     pub desktop_icons: DesktopIcons,
@@ -40,6 +41,14 @@ pub struct Config {
     pub shortcuts: Vec<Shortcut>,
     pub idle: Idle,
     pub modules: Modules,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Displays {
+    /// The plug of the main monitor, like "DP-1". The icons, the widgets, the
+    /// pop-ups and new games are there. Without one, it is the one on the left.
+    pub main: String,
 }
 
 /// Warmer colors and dark mode, from one time until another.

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The files and folders on the desktop. They are in a see-through window that
-//! lies on the wallpaper, on the first screen.
+//! lies on the wallpaper. How they are spread over many monitors is in
+//! `icon_screens.rs`.
 //!
 //! Keys work like in a file manager: arrows and letters select, Enter opens,
 //! Delete moves to the trash, F2 renames, Ctrl+C, X and V copy and move,
@@ -21,8 +22,9 @@ use desktop::{
     apps::{self, App},
     canvas::Rect,
     clipboard,
-    files::{self, Entry, Place, Places, Undo, arrange, complain, file_name},
+    files::{self, Entry, Undo, complain, file_name},
     lang::t,
+    places::{self, Place, Shown, Spots},
     theme::with_opacity,
     ui::{Align, Button, Key, Kind, SMALL, TEXT, Ui},
     wayland::watch_folder,
@@ -33,21 +35,18 @@ use smithay_client_toolkit::{
         client::protocol::wl_output::WlOutput,
     },
     seat::keyboard::{KeyEvent, Keysym},
-    shell::{
-        WaylandSurface,
-        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface},
-    },
 };
 
 use crate::{
-    Taskbar, View,
+    Taskbar,
+    icon_screens::{Carried, IconWindow},
     popups::{LINE, Popup, pin_label, toggle_pin},
 };
 
 /// Between the icons and the edge of the screen.
-const EDGE: f32 = 8.0;
+pub const EDGE: f32 = 8.0;
 /// The height of one line of a name.
-const TEXT_LINE: f32 = 17.0;
+pub const TEXT_LINE: f32 = 17.0;
 /// Two clicks within this time open a file.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Letters that follow each other this fast are the start of one name.
@@ -56,12 +55,17 @@ const TYPING: Duration = Duration::from_millis(900);
 const MOST_UNDO: usize = 50;
 
 pub struct DesktopIcons {
-    pub window: Option<IconWindow>,
+    /// One for each monitor.
+    pub windows: Vec<IconWindow>,
+    /// The one that was used last, for keys and new files.
+    pub in_use: usize,
     folder: PathBuf,
-    entries: Vec<Entry>,
+    pub entries: Vec<Entry>,
     /// Where the user put them.
-    places: Places,
-    selected: Vec<PathBuf>,
+    pub spots: Spots,
+    pub selected: Vec<PathBuf>,
+    /// Those that the mouse holds.
+    pub carried: Option<Carried>,
     /// The one that was selected last. Arrow keys start from here.
     current: Option<PathBuf>,
     /// They were cut, and move when they are pasted.
@@ -83,20 +87,16 @@ pub struct DesktopIcons {
     pub has_keyboard: bool,
 }
 
-pub struct IconWindow {
-    pub output: WlOutput,
-    pub layer: LayerSurface,
-    pub view: View,
-}
-
 impl DesktopIcons {
     pub fn new() -> Self {
         DesktopIcons {
-            window: None,
+            windows: Vec::new(),
+            in_use: 0,
             folder: files::desktop_folder(),
             entries: Vec::new(),
-            places: files::load_places(),
+            spots: places::load(),
             selected: Vec::new(),
+            carried: None,
             current: None,
             cut: Vec::new(),
             undo: Vec::new(),
@@ -110,6 +110,13 @@ impl DesktopIcons {
         }
     }
 
+    /// They open again in the right place.
+    pub fn close_windows(&mut self) {
+        self.windows.clear();
+        self.carried = None;
+        self.in_use = 0;
+    }
+
     fn entry(&self, path: &Path) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.path == path)
     }
@@ -119,53 +126,13 @@ impl DesktopIcons {
         self.current = Some(path);
     }
 
-    fn remember(&mut self, undo: Vec<Undo>) {
+    pub fn remember(&mut self, undo: Vec<Undo>) {
         if !undo.is_empty() {
             self.undo.push(undo);
             if self.undo.len() > MOST_UNDO {
                 self.undo.remove(0);
             }
         }
-    }
-}
-
-/// How the icons are spread over the window.
-struct Grid {
-    icon: f32,
-    cell: (f32, f32),
-    /// Columns and rows.
-    size: Place,
-}
-
-impl Grid {
-    fn new(icon: f32, (width, height): (f32, f32)) -> Self {
-        let icon = icon.clamp(16.0, 128.0);
-        let cell = ((icon + 40.0).max(92.0), icon + 2.0 * TEXT_LINE + 20.0);
-        let count = |space: f32, one: f32| ((space - 2.0 * EDGE) / one).floor().max(1.0) as usize;
-        Grid {
-            icon,
-            cell,
-            size: (count(width, cell.0), count(height, cell.1)),
-        }
-    }
-
-    fn area(&self, (column, row): Place) -> Rect {
-        let (width, height) = self.cell;
-        let x = EDGE + column as f32 * width;
-        let y = EDGE + row as f32 * height;
-        Rect::new(x, y, width, height)
-    }
-
-    /// The place at a point, or the nearest one.
-    fn place(&self, (x, y): (f32, f32)) -> Place {
-        let nearest = |position: f32, one: f32, count: usize| {
-            (((position - EDGE) / one).max(0.0) as usize).min(count - 1)
-        };
-        let (columns, rows) = self.size;
-        (
-            nearest(x, self.cell.0, columns),
-            nearest(y, self.cell.1, rows),
-        )
     }
 }
 
@@ -185,15 +152,13 @@ impl Taskbar {
         }
     }
 
-    /// Opens or closes their window, and reads the folder again if needed.
+    /// Opens or closes their windows, and reads the folder again if needed.
     pub fn update_icons(&mut self) {
         if !self.config.desktop_icons.on {
-            self.icons.window = None;
+            self.icons.close_windows();
             return;
         }
-        if self.icons.window.is_none() {
-            self.open_icon_window();
-        }
+        self.open_icon_windows();
         if self.icons.outdated {
             self.read_desktop();
         }
@@ -218,55 +183,27 @@ impl Taskbar {
                 })
                 .collect();
             let known = |name: &String| names.contains(name) || deleted.contains(name);
-            icons.places.retain(|name, _| known(name));
+            icons.spots.retain(|name, _| known(name));
             let exists = |path: &PathBuf| names.contains(&file_name(path));
             icons.selected.retain(exists);
             icons.current = icons.current.take().filter(exists);
-            if let Some(window) = &mut self.icons.window {
+            for window in &mut self.icons.windows {
                 window.view.needs_draw = true;
             }
         }
     }
 
-    fn open_icon_window(&mut self) {
-        let Some(bar) = self.bars.first() else {
-            return;
-        };
-        let (output, scale) = (bar.output.clone(), bar.view.scale);
-        let layer = self.create_layer(&output, Layer::Bottom, "desktop-icons");
-        layer.set_anchor(Anchor::all());
-        self.keep_off_bar(&layer);
-        // It gets the keyboard with a click, and loses it to the next window.
-        layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
-        layer.commit();
-        self.icons.window = Some(IconWindow {
-            output,
-            layer,
-            // The size stays zero until the window manager is ready for it.
-            view: View::new((0.0, 0.0), scale),
-        });
-    }
-
-    fn grid(&self) -> Grid {
-        let window = self.icons.window.as_ref();
-        let size = window.map_or((0.0, 0.0), |window| window.view.size);
-        Grid::new(self.config.desktop_icons.size, size)
-    }
-
-    /// Where every icon is.
-    fn icon_places(&self, grid: &Grid) -> Vec<Place> {
-        let entries = self.icons.entries.iter();
-        let names: Vec<_> = entries.map(|entry| file_name(&entry.path)).collect();
-        arrange(&names, &self.icons.places, grid.size)
-    }
-
-    pub fn draw_icons(&mut self, ui: &mut Ui) {
+    pub fn draw_icons(&mut self, ui: &mut Ui, window: usize) {
         let (width, height) = ui.size();
         let ground = ui.drag("ground", Rect::new(0.0, 0.0, width, height));
         let mouse = ui.memory.mouse.unwrap_or_default();
-        let grid = self.grid();
-        let places = self.icon_places(&grid);
-        let entries = self.icons.entries.clone();
+        let shown = self.shown_icons();
+        let icons: Vec<(Entry, Rect, Shown)> = (self.icons.entries.iter().cloned())
+            .zip(shown)
+            .filter(|(_, shown)| shown.screen == window)
+            .map(|(entry, shown)| (entry, self.icon_area(shown), shown))
+            .collect();
+        let selected = self.icons.selected.clone();
         if ground.response.hovered && ui.input.press.is_some() && !self.control {
             self.icons.selected.clear();
         }
@@ -276,106 +213,93 @@ impl Taskbar {
             Rect::new(from_x.min(mouse.0), from_y.min(mouse.1), x.abs(), y.abs())
         });
         if let Some(frame) = frame {
-            let inside = entries.iter().zip(&places).filter(|(_, place)| {
-                let overlap = grid.area(**place).inset(10.0).overlap(&frame);
+            let inside = icons.iter().filter(|(_, area, _)| {
+                let overlap = area.inset(10.0).overlap(&frame);
                 overlap.w > 0.0 && overlap.h > 0.0
             });
-            self.icons.selected = inside.map(|(entry, _)| entry.path.clone()).collect();
+            self.icons.selected = inside.map(|(entry, ..)| entry.path.clone()).collect();
             self.icons.current = self.icons.selected.last().cloned();
         }
 
         let mut carried = None;
-        let mut open = None;
-        let mut menu = None;
-        for (index, entry) in entries.iter().enumerate() {
-            let area = grid.area(places[index]).inset(2.0);
-            let drag = ui.drag(("file", &entry.path), area);
+        let mut hovered = None;
+        for (entry, area, shown) in &icons {
+            let drag = ui.drag(("file", &entry.path), area.inset(2.0));
             if drag.response.held && ui.input.press.is_some() {
-                self.press_icon(index, ui.input.press, &entries, &places);
+                self.press_icon(entry, *shown, ui.input.press);
             }
             if let Some(moved) = drag.moved {
-                carried = Some((index, moved, drag.dropped));
+                carried = Some((entry.path.clone(), moved, drag.dropped));
             }
-            if carried.is_some() && self.is_selected(&entry.path) {
-                continue;
-            }
-            if self.is_selected(&entry.path) {
-                let color = with_opacity(ui.theme.accent, 0.30);
-                ui.fill(area, ui.radius(), color);
-                ui.outline(area, ui.radius(), with_opacity(ui.theme.accent, 0.60));
-            } else if drag.response.hovered {
-                ui.fill(area, ui.radius(), [0xff, 0xff, 0xff, 0x1c]);
-            }
-            draw_entry(ui, entry, area, grid.icon);
-            if self.icons.cut.contains(&entry.path) {
-                // They are still there, but only until they are pasted.
-                ui.fill(area, ui.radius(), [0x10, 0x10, 0x14, 0x80]);
+            if drag.response.hovered {
+                hovered = Some(&entry.path);
             }
             if drag.response.left() && !self.control && !self.shift {
-                let last = self.icons.last_click.take();
-                let twice = last.is_some_and(|(path, time)| {
-                    path == entry.path && time.elapsed() < DOUBLE_CLICK
-                });
-                self.icons.select(entry.path.clone());
-                match twice {
-                    true => open = Some(entry),
-                    false => self.icons.last_click = Some((entry.path.clone(), Instant::now())),
-                }
+                self.click_icon(entry, window, mouse);
             } else if drag.response.right() {
-                menu = Some(entry);
+                let area = Rect::new(mouse.0, mouse.1, 1.0, 1.0);
+                self.open_file_menu(entry, window, area);
+            }
+        }
+        match carried {
+            Some((held, moved, dropped)) => {
+                self.carry(window, held, moved, mouse);
+                if dropped {
+                    return self.drop_carried();
+                }
+            }
+            None => self.stop_carrying(window),
+        }
+        if self.icons.selected != selected {
+            // It may have been on another monitor before.
+            for (index, other) in self.icons.windows.iter_mut().enumerate() {
+                other.view.needs_draw |= index != window;
             }
         }
 
-        // Those in the hand are above all others.
-        if let Some((held, moved, dropped)) = carried {
-            let group: Vec<usize> = (0..entries.len())
-                .filter(|index| self.is_selected(&entries[*index].path))
-                .collect();
-            let to = grid.place(mouse);
-            let below = places.iter().position(|place| *place == to);
-            let folder = below.filter(|below| !group.contains(below) && entries[*below].is_folder);
-            if dropped {
-                match folder {
-                    Some(folder) => {
-                        let files: Vec<_> = (group.iter())
-                            .map(|index| entries[*index].path.clone())
-                            .collect();
-                        let folder = &entries[folder].path;
-                        let (done, result) = files::paste(&files, folder, true);
-                        self.icons.remember(done);
-                        self.file_result(result);
-                    }
-                    None => self.place_icons(held, &group, to, &places, grid.size),
-                }
-                return;
-            }
-            let target = grid.area(to).inset(2.0);
-            let color = match folder {
-                Some(_) => with_opacity(ui.theme.accent, 0.45),
-                None => [0xff, 0xff, 0xff, 0x1c],
-            };
-            ui.fill(target, ui.radius(), color);
-            for index in group {
-                let from = grid.area(places[index]).inset(2.0);
-                let area = Rect::new(from.x + moved.0, from.y + moved.1, from.w, from.h);
-                draw_entry(ui, &entries[index], area, grid.icon);
+        for (entry, area, _) in &icons {
+            if !self.is_carried(entry) {
+                self.draw_icon(ui, entry, area.inset(2.0), hovered == Some(&entry.path));
             }
         }
+        self.draw_carried(ui, window);
         if let Some(frame) = frame {
             ui.fill(frame, 3.0, with_opacity(ui.theme.accent, 0.18));
             ui.outline(frame, 3.0, with_opacity(ui.theme.accent, 0.80));
         }
-
-        if let Some(entry) = open {
-            self.open_entry(entry, Rect::new(mouse.0, mouse.1, 1.0, 1.0));
-        } else if let Some(entry) = menu {
-            let area = Rect::new(mouse.0, mouse.1, 1.0, 1.0);
-            self.open_file_menu(entry, area);
-        } else if ground.response.right()
-            && let Some(window) = &self.icons.window
+        if ground.response.right()
+            && let Some(window) = self.icons.windows.get(window)
         {
             let layer = window.layer.clone();
             self.open_desktop_menu(&layer, mouse);
+        }
+    }
+
+    fn draw_icon(&self, ui: &mut Ui, entry: &Entry, area: Rect, hovered: bool) {
+        if self.is_selected(&entry.path) {
+            let color = with_opacity(ui.theme.accent, 0.30);
+            ui.fill(area, ui.radius(), color);
+            ui.outline(area, ui.radius(), with_opacity(ui.theme.accent, 0.60));
+        } else if hovered {
+            ui.fill(area, ui.radius(), [0xff, 0xff, 0xff, 0x1c]);
+        }
+        draw_entry(ui, entry, area, self.grid(0).icon);
+        if self.icons.cut.contains(&entry.path) {
+            // They are still there, but only until they are pasted.
+            ui.fill(area, ui.radius(), [0x10, 0x10, 0x14, 0x80]);
+        }
+    }
+
+    /// The second click in a short time opens the file.
+    fn click_icon(&mut self, entry: &Entry, window: usize, mouse: (f32, f32)) {
+        let last = self.icons.last_click.take();
+        let twice =
+            last.is_some_and(|(path, time)| path == entry.path && time.elapsed() < DOUBLE_CLICK);
+        self.icons.select(entry.path.clone());
+        if twice {
+            self.open_entry(entry, window, Rect::new(mouse.0, mouse.1, 1.0, 1.0));
+        } else {
+            self.icons.last_click = Some((entry.path.clone(), Instant::now()));
         }
     }
 
@@ -384,111 +308,52 @@ impl Taskbar {
     }
 
     /// With Ctrl, one more is selected, with Shift all up to this one.
-    fn press_icon(
-        &mut self,
-        index: usize,
-        button: Option<Button>,
-        entries: &[Entry],
-        places: &[Place],
-    ) {
-        let path = entries[index].path.clone();
-        let icons = &mut self.icons;
-        let selected = icons.selected.contains(&path);
+    fn press_icon(&mut self, entry: &Entry, shown: Shown, button: Option<Button>) {
+        let path = entry.path.clone();
+        let selected = self.is_selected(&path);
         if button != Some(Button::Left) {
             if !selected {
-                icons.select(path);
+                self.icons.select(path);
             }
         } else if self.control {
             match selected {
-                true => icons.selected.retain(|other| *other != path),
-                false => icons.selected.push(path.clone()),
+                true => self.icons.selected.retain(|other| *other != path),
+                false => self.icons.selected.push(path.clone()),
             }
-            icons.current = Some(path);
+            self.icons.current = Some(path);
         } else if self.shift
-            && let Some(current) = &icons.current
-            && let Some(from) = entries.iter().position(|entry| entry.path == *current)
+            && let Some(from) = self.current_icon()
+            && from.screen == shown.screen
         {
-            let (from, to) = (places[from], places[index]);
-            let range = from.min(to)..=from.max(to);
-            icons.selected = (entries.iter().zip(places))
-                .filter(|(_, place)| range.contains(place))
+            let range = from.place.min(shown.place)..=from.place.max(shown.place);
+            self.icons.selected = (self.icons.entries.iter().zip(self.shown_icons()))
+                .filter(|(_, other)| other.screen == from.screen && range.contains(&other.place))
                 .map(|(entry, _)| entry.path.clone())
                 .collect();
         } else if !selected {
-            icons.select(path);
+            self.icons.select(path);
         }
     }
 
-    fn open_file_menu(&mut self, entry: &Entry, area: Rect) {
-        let height = self.file_menu(entry).len() as f32 * LINE + 12.0;
-        self.open_on_icons(Popup::File(entry.path.clone()), height, area);
+    fn shown_icon(&self, path: &Path) -> Option<Shown> {
+        let index = (self.icons.entries.iter()).position(|entry| entry.path == path)?;
+        self.shown_icons().get(index).copied()
     }
 
-    pub fn open_on_icons(&mut self, popup: Popup, height: f32, area: Rect) {
-        if let Some(window) = &self.icons.window {
+    fn current_icon(&self) -> Option<Shown> {
+        self.shown_icon(self.icons.current.as_deref()?)
+    }
+
+    fn open_file_menu(&mut self, entry: &Entry, window: usize, area: Rect) {
+        let height = self.file_menu(entry).len() as f32 * LINE + 12.0;
+        self.open_on_icons(Popup::File(entry.path.clone()), window, height, area);
+    }
+
+    pub fn open_on_icons(&mut self, popup: Popup, window: usize, height: f32, area: Rect) {
+        if let Some(window) = self.icons.windows.get(window) {
             let layer = window.layer.clone();
             self.open_on_desktop(&layer, popup, height, area);
         }
-    }
-
-    /// Remembers where every icon is now.
-    fn keep_places(&mut self) {
-        let window = self.icons.window.as_ref();
-        let ready = window.is_some_and(|window| window.view.size.0 > 0.0);
-        if !ready || self.icons.entries.is_empty() {
-            return;
-        }
-        let places = self.icon_places(&self.grid());
-        for (entry, place) in self.icons.entries.iter().zip(places) {
-            self.icons.places.insert(file_name(&entry.path), place);
-        }
-        files::save_places(&self.icons.places);
-    }
-
-    /// Puts icons somewhere else: the one in the hand goes to `to`, the others
-    /// keep their distance from it.
-    fn place_icons(
-        &mut self,
-        held: usize,
-        group: &[usize],
-        to: Place,
-        places: &[Place],
-        size: Place,
-    ) {
-        self.keep_places();
-        let names: Vec<String> = (self.icons.entries.iter())
-            .map(|entry| file_name(&entry.path))
-            .collect();
-        let from = places[held];
-        let new = |place: Place| {
-            let shift = |place: usize, from: usize, to: usize, count: usize| {
-                (place + to).saturating_sub(from).min(count - 1)
-            };
-            let column = shift(place.0, from.0, to.0, size.0);
-            (column, shift(place.1, from.1, to.1, size.1))
-        };
-        let targets: Vec<Place> = group.iter().map(|index| new(places[*index])).collect();
-        for (index, name) in names.iter().enumerate() {
-            if group.contains(&index) || !targets.contains(&places[index]) {
-                continue;
-            }
-            match group {
-                // If there is one already, they swap.
-                [_] => self.icons.places.insert(name.clone(), from),
-                // It looks for a free place.
-                _ => self.icons.places.remove(name),
-            };
-        }
-        for (index, target) in group.iter().zip(targets) {
-            self.icons.places.insert(names[*index].clone(), target);
-        }
-        files::save_places(&self.icons.places);
-    }
-
-    pub fn sort_icons(&mut self) {
-        self.icons.places.clear();
-        files::save_places(&self.icons.places);
-        self.redraw_all();
     }
 
     /// Creates a file or folder where the menu was opened, and asks for its name.
@@ -496,12 +361,9 @@ impl Taskbar {
         match create(&self.icons.folder) {
             Ok(path) => {
                 self.keep_places();
-                let grid = self.grid();
-                let place = grid.place(self.icons.menu_at);
-                if !self.icon_places(&grid).contains(&place) {
-                    self.icons.places.insert(file_name(&path), place);
-                    files::save_places(&self.icons.places);
-                }
+                let window = self.icons.in_use;
+                let place = self.grid(window).place(self.icons.menu_at);
+                self.put_icon(file_name(&path), window, place);
                 self.icons.entries = files::list(&self.icons.folder);
                 self.icons.select(path.clone());
                 self.icons.remember(vec![Undo::Created(path.clone())]);
@@ -513,17 +375,15 @@ impl Taskbar {
     }
 
     fn ask_name(&mut self, path: PathBuf, name: &str) {
-        let grid = self.grid();
-        let index = (self.icons.entries.iter()).position(|entry| entry.path == path);
-        let Some(place) = index.map(|index| self.icon_places(&grid)[index]) else {
+        let Some(shown) = self.shown_icon(&path) else {
             return;
         };
         self.icons.new_name = name.into();
         self.icons.is_new = false;
-        let area = grid.area(place);
+        let area = self.icon_area(shown);
         // Right below the icon, where the name is.
-        let icon = Rect::new(area.x, area.y, area.w, grid.icon + 8.0);
-        self.open_on_icons(Popup::Rename(path), 52.0, icon);
+        let icon = Rect::new(area.x, area.y, area.w, self.grid(shown.screen).icon + 8.0);
+        self.open_on_icons(Popup::Rename(path), shown.screen, 52.0, icon);
     }
 
     pub fn draw_rename(&mut self, ui: &mut Ui, panel: Rect, path: &Path) -> f32 {
@@ -564,9 +424,9 @@ impl Taskbar {
             Ok(new) => {
                 // It stays in its place.
                 self.keep_places();
-                if let Some(place) = self.icons.places.remove(&file_name(path)) {
-                    self.icons.places.insert(file_name(&new), place);
-                    files::save_places(&self.icons.places);
+                if let Some(spot) = self.icons.spots.remove(&file_name(path)) {
+                    self.icons.spots.insert(file_name(&new), spot);
+                    places::save(&self.icons.spots);
                 }
                 if new != path {
                     let undo = Undo::Moved(path.into(), new.clone());
@@ -579,7 +439,7 @@ impl Taskbar {
         }
     }
 
-    fn file_result(&mut self, result: io::Result<()>) {
+    pub fn file_result(&mut self, result: io::Result<()>) {
         self.icons.outdated = true;
         if let Err(err) = result {
             let text = match err.kind() {
@@ -641,15 +501,19 @@ impl Taskbar {
 
     pub fn paste_icons(&mut self) {
         let events = self.events.clone();
+        let window = self.icons.windows.get(self.icons.in_use);
+        let output = window.map(|window| window.output.clone());
         self.clipboard
-            .paste_files(&events, |taskbar: &mut Taskbar, files, cut| {
+            .paste_files(&events, move |taskbar: &mut Taskbar, files, cut| {
                 let folder = taskbar.icons.folder.clone();
                 let (sender, finished) = channel();
-                let added = taskbar.events.insert_source(finished, |event, _, taskbar| {
-                    if let ChannelEvent::Msg((done, result)) = event {
-                        taskbar.pasted(done, result);
-                    }
-                });
+                let added = taskbar
+                    .events
+                    .insert_source(finished, move |event, _, taskbar| {
+                        if let ChannelEvent::Msg((done, result)) = event {
+                            taskbar.pasted(done, result, output.as_ref());
+                        }
+                    });
                 if added.is_err() {
                     return;
                 }
@@ -658,7 +522,7 @@ impl Taskbar {
             });
     }
 
-    fn pasted(&mut self, done: Vec<Undo>, result: io::Result<()>) {
+    fn pasted(&mut self, done: Vec<Undo>, result: io::Result<()>, output: Option<&WlOutput>) {
         self.icons.cut.clear();
         self.icons.selected = (done.iter())
             .filter_map(|undo| match undo {
@@ -667,6 +531,11 @@ impl Taskbar {
             })
             .collect();
         self.icons.current = self.icons.selected.last().cloned();
+        let selected = self.icons.selected.iter();
+        let names: Vec<String> = selected.map(|path| file_name(path)).collect();
+        if let Some(output) = output {
+            self.put_icons_on(&names, output);
+        }
         self.icons.remember(done);
         self.file_result(result);
         self.redraw_all();
@@ -674,12 +543,10 @@ impl Taskbar {
 
     /// Deleting for good can't be taken back, so this asks first.
     fn ask_delete(&mut self) {
-        let grid = self.grid();
         let first = self.icons.selected.first();
-        let index = (self.icons.entries.iter()).position(|entry| Some(&entry.path) == first);
-        if let Some(index) = index {
-            let area = grid.area(self.icon_places(&grid)[index]);
-            self.open_on_icons(Popup::Delete, 118.0, area);
+        if let Some(shown) = first.and_then(|path| self.shown_icon(path)) {
+            let area = self.icon_area(shown);
+            self.open_on_icons(Popup::Delete, shown.screen, 118.0, area);
         }
     }
 
@@ -785,15 +652,12 @@ impl Taskbar {
     }
 
     fn open_selected(&mut self) {
-        let grid = self.grid();
-        let places = self.icon_places(&grid);
-        let selected = &self.icons.selected;
-        let entries: Vec<_> = (self.icons.entries.iter().zip(places))
-            .filter(|(entry, _)| selected.contains(&entry.path))
-            .map(|(entry, place)| (entry.clone(), grid.area(place)))
+        let entries: Vec<_> = (self.icons.entries.iter().cloned())
+            .zip(self.shown_icons())
+            .filter(|(entry, _)| self.is_selected(&entry.path))
             .collect();
-        for (entry, area) in entries {
-            self.open_entry(&entry, area);
+        for (entry, shown) in entries {
+            self.open_entry(&entry, shown.screen, self.icon_area(shown));
         }
     }
 
@@ -848,15 +712,14 @@ impl Taskbar {
             }
             Keysym::Menu | Keysym::F10 => {
                 let current = self.icons.current.clone();
-                let grid = self.grid();
-                let index = (self.icons.entries.iter())
-                    .position(|entry| Some(&entry.path) == current.as_ref())
-                    .filter(|_| !selected.is_empty());
-                if let Some(index) = index {
-                    let area = grid.area(self.icon_places(&grid)[index]).inset(20.0);
-                    let entry = self.icons.entries[index].clone();
-                    self.open_file_menu(&entry, area);
-                } else if let Some(window) = &self.icons.window {
+                let entry = current.filter(|_| !selected.is_empty());
+                let entry = entry.and_then(|path| self.icons.entry(&path).cloned());
+                if let Some(entry) = entry
+                    && let Some(shown) = self.current_icon()
+                {
+                    let area = self.icon_area(shown).inset(20.0);
+                    self.open_file_menu(&entry, shown.screen, area);
+                } else if let Some(window) = self.icons.windows.get(self.icons.in_use) {
                     let layer = window.layer.clone();
                     self.open_desktop_menu(&layer, (EDGE, EDGE));
                 }
@@ -876,17 +739,22 @@ impl Taskbar {
 
     /// Selects the next icon in a direction.
     fn select_next(&mut self, (right, down): (i32, i32)) {
-        let grid = self.grid();
-        let places = self.icon_places(&grid);
-        let index = |path: &PathBuf| (self.icons.entries.iter()).position(|it| it.path == *path);
-        let current = self.icons.current.as_ref().and_then(index);
+        // They stay on the monitor of the current one.
+        let current = self.current_icon();
+        let screen = current.map_or(self.icons.in_use, |shown| shown.screen);
+        let (paths, places): (Vec<_>, Vec<_>) = (self.icons.entries.iter())
+            .zip(self.shown_icons())
+            .filter(|(_, shown)| shown.screen == screen)
+            .map(|(entry, shown)| (entry.path.clone(), shown.place))
+            .unzip();
+        let current = current.and_then(|shown| places.iter().position(|it| *it == shown.place));
         let next = match current {
             // The first key only shows where one is.
             None => (0..places.len()).min_by_key(|index| places[*index]),
             Some(current) if self.icons.selected.is_empty() => Some(current),
             Some(current) => next_place(&places, places[current], (right, down)).or(Some(current)),
         };
-        let Some(path) = next.map(|index| self.icons.entries[index].path.clone()) else {
+        let Some(path) = next.map(|index| paths[index].clone()) else {
             return;
         };
         if self.shift {
@@ -962,7 +830,7 @@ fn next_place(places: &[Place], from: Place, (right, down): (i32, i32)) -> Optio
 }
 
 /// The icon with its name below. It can be read on any wallpaper.
-fn draw_entry(ui: &mut Ui, entry: &Entry, area: Rect, icon: f32) {
+pub fn draw_entry(ui: &mut Ui, entry: &Entry, area: Rect, icon: f32) {
     let middle = (area.middle().0, area.y + 6.0 + icon / 2.0);
     match &entry.app {
         Some(app) => ui.app_icon(app, middle, icon),
@@ -1000,23 +868,5 @@ mod tests {
         assert_eq!(next(0, (-1, 0)), None);
         assert_eq!(next(2, (10000, 10000)), Some(4));
         assert_eq!(next(2, (-10000, -10000)), Some(0));
-    }
-
-    #[test]
-    fn places_of_the_grid() {
-        let grid = Grid::new(48.0, (1920.0, 1032.0));
-        for place in [(0, 0), (3, 2), (grid.size.0 - 1, grid.size.1 - 1)] {
-            let area = grid.area(place);
-            assert_eq!(grid.place(area.middle()), place);
-            assert!(area.right() <= 1920.0 && area.bottom() <= 1032.0);
-        }
-        // Next to the grid, the nearest one counts.
-        assert_eq!(grid.place((-50.0, -5.0)), (0, 0));
-        assert_eq!(
-            grid.place((5000.0, 5000.0)),
-            (grid.size.0 - 1, grid.size.1 - 1)
-        );
-        // The size isn't known yet.
-        assert_eq!(Grid::new(48.0, (0.0, 0.0)).size, (1, 1));
     }
 }

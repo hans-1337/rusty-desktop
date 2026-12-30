@@ -56,6 +56,7 @@ pub fn apply(config: &Config) {
     comp("cursor_shake_to_find", shake);
     comp("animations", animations(&config.animations));
     comp("night_light", config.evening.warmth().to_string());
+    comp("main_output", main_output(&config.displays.main));
 
     // This file belongs to the window manager's own settings. Without any
     // shortcuts of ours, one that somebody wrote by hand stays as it is.
@@ -100,6 +101,12 @@ fn tell_apps(config: &Config, dark: bool) {
             }
         }
     });
+}
+
+/// Without a choice, the window manager decides.
+fn main_output(name: &str) -> String {
+    let name = Some(name).filter(|name| !name.is_empty());
+    format!("{name:?}")
 }
 
 fn animations(animations: &Animations) -> String {
@@ -188,6 +195,12 @@ pub fn split(layout: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_monitor() {
+        assert_eq!(main_output("DP-1"), r#"Some("DP-1")"#);
+        assert_eq!(main_output(""), "None");
+    }
 
     #[test]
     fn keyboards() {

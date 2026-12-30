@@ -69,8 +69,10 @@ impl Taskbar {
         {
             return Some(Target::Notices);
         }
-        if (self.icons.window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface) {
-            return Some(Target::Icons);
+        let icons = &self.icons.windows;
+        if let Some(index) = (icons.iter()).position(|window| window.layer.wl_surface() == surface)
+        {
+            return Some(Target::Icons(index));
         }
         let widgets = &self.widgets.windows;
         if let Some(index) =
@@ -105,11 +107,11 @@ impl Taskbar {
             // The pop-up knows its bar by the position in the list.
             self.close_popup();
         }
-        let window = self.icons.window.as_ref();
-        if window.is_some_and(|window| gone(&window.output, &window.layer)) {
-            // Its menu can't stay without it. It opens again on another screen.
+        let mut windows = self.icons.windows.iter();
+        if windows.any(|window| gone(&window.output, &window.layer)) {
+            // Its menu can't stay without it. The icons go to another screen.
             self.close_popup();
-            self.icons.window = None;
+            self.icons.close_windows();
         }
         let window = self.notice_window.as_ref();
         if window.is_some_and(|window| gone(&window.output, &window.layer)) {
@@ -223,9 +225,12 @@ impl Touched for Taskbar {
         if let Target::Bar(index) = target {
             self.last_bar = index;
         }
-        let on_desktop = matches!(target, Target::Icons | Target::Widget(_));
+        let on_desktop = matches!(target, Target::Icons(_) | Target::Widget(_));
         if on_desktop && matches!(event.kind, PointerEventKind::Press { .. }) {
             self.close_popup();
+            if let Target::Icons(index) = target {
+                self.icons.in_use = index;
+            }
         }
         if let Target::Widget(index) = target
             && self.hold_widget(index, event)
@@ -301,7 +306,10 @@ impl KeyboardHandler for Taskbar {
     ) {
         self.serial = serial;
         let target = self.target(surface);
-        self.icons.has_keyboard = target == Some(Target::Icons);
+        self.icons.has_keyboard = matches!(target, Some(Target::Icons(_)));
+        if let Some(Target::Icons(index)) = target {
+            self.icons.in_use = index;
+        }
         if matches!(target, Some(Target::Shot(_))) {
             self.screenshot_has_keyboard();
         }
@@ -490,9 +498,7 @@ impl LayerShellHandler for Taskbar {
             window.view.size = (width as f32, height as f32);
             window.view.needs_draw = true;
         }
-        if let Some(window) = self.icons.window.as_mut()
-            && window.layer == *layer
-        {
+        for window in (self.icons.windows.iter_mut()).filter(|window| window.layer == *layer) {
             window.view.size = (width as f32, height as f32);
             window.view.needs_draw = true;
         }
@@ -536,7 +542,10 @@ impl OutputHandler for Taskbar {
         self.add_screen(output);
     }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    /// It has another place among the others, or another size.
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
+        self.redraw_all();
+    }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, gone: WlOutput) {
         self.remove_output(|output, _| *output == gone);
