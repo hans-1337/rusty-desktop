@@ -823,7 +823,7 @@ impl Taskbar {
                 34.0,
             )
         };
-        let contains = |list: &[String]| list.iter().any(|id| *id == app.id);
+        let contains = |list: &[String]| list.contains(&app.id);
         let label = match contains(&self.config.start.pinned) {
             true => t("Unpin from Start", "Odepnout ze Startu"),
             false => t("Pin to Start", "Připnout na Start"),

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the desktop and installs it.
+# Builds the desktop and installs it. The download from the releases on GitHub is
+# built already, there it only installs.
 #
 #   ./install.sh               build and install
 #   ./install.sh --uninstall   remove it again, your settings stay
@@ -43,10 +44,23 @@ if [ "$(id -u)" = 0 ] && [ -z "$DESTDIR" ]; then
     echo "Please run this as a normal user, it asks for the password when it needs it."
     exit 1
 fi
-command -v cargo >/dev/null || { echo "Rust is missing, see https://rustup.rs"; exit 1; }
-echo "Building. The first time, this takes a while."
-cargo build --release --locked
-cargo build --release --locked --manifest-path desktop/Cargo.toml
+if [ -e ready-made ]; then
+    # Better now than at the next login.
+    if [ -z "$DESTDIR" ]; then
+        missing=$(ldd target/release/cosmic-comp desktop/target/release/* 2>&1 |
+            grep -E "not found" | sort -u) || true
+        if [ -n "$missing" ]; then
+            printf 'Something is missing:\n%s\n' "$missing"
+            echo "Please install what README.md lists, and update your system."
+            exit 1
+        fi
+    fi
+else
+    command -v cargo >/dev/null || { echo "Rust is missing, see https://rustup.rs"; exit 1; }
+    echo "Building. The first time, this takes a while."
+    cargo build --release --locked
+    cargo build --release --locked --manifest-path desktop/Cargo.toml
+fi
 
 put() { $sudo install -Dm"$1" "$2" "$3"; }
 parts=$target/lib/rusty-desktop

@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A small Windows 11 style taskbar, Start menu and Settings app"
@@ -41,3 +41,10 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = true
+
+[lints.clippy]
+# These don't make anything clearer here.
+needless_range_loop = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+field_reassign_with_default = "allow"

@@ -192,7 +192,7 @@ pub fn downloads() -> Vec<PathBuf> {
         .filter(|path| path.is_file() && (is_font(path) || is_archive(path)))
         .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     files.into_iter().map(|(_, path)| path).take(6).collect()
 }
 

@@ -680,7 +680,7 @@ mod tests {
         fs::write(from.join("sub/a.txt"), "a").unwrap();
         std::os::unix::fs::symlink("nowhere", from.join("link")).unwrap();
 
-        let (done, result) = paste(&[from.clone()], &to, false);
+        let (done, result) = paste(std::slice::from_ref(&from), &to, false);
         result.unwrap();
         assert_eq!(done, [Undo::Created(to.join("from"))]);
         assert_eq!(fs::read_to_string(to.join("from/sub/a.txt")).unwrap(), "a");
@@ -688,22 +688,30 @@ mod tests {
 
         // A copy next to the original.
         let file = from.join("sub/a.txt");
-        paste(&[file.clone()], &from.join("sub"), false).1.unwrap();
-        paste(&[file.clone()], &from.join("sub"), false).1.unwrap();
+        paste(std::slice::from_ref(&file), &from.join("sub"), false)
+            .1
+            .unwrap();
+        paste(std::slice::from_ref(&file), &from.join("sub"), false)
+            .1
+            .unwrap();
         let word = t("copy", "kopie");
         assert!(from.join(format!("sub/a ({word}).txt")).exists());
         assert!(from.join(format!("sub/a ({word}) 2.txt")).exists());
 
         // Moving, and back again.
-        let (done, result) = paste(&[file.clone()], &to, true);
+        let (done, result) = paste(std::slice::from_ref(&file), &to, true);
         result.unwrap();
         assert!(!file.exists() && to.join("a.txt").exists());
         done[0].run().unwrap();
         assert!(file.exists() && !to.join("a.txt").exists());
 
         // Never into itself, and nothing is replaced.
-        assert!(paste(&[from.clone()], &from.join("sub"), false).1.is_err());
-        assert!(paste(&[from.clone()], &to, true).1.is_err());
+        assert!(
+            paste(std::slice::from_ref(&from), &from.join("sub"), false)
+                .1
+                .is_err()
+        );
+        assert!(paste(std::slice::from_ref(&from), &to, true).1.is_err());
         assert!(from.join("sub/a.txt").exists());
 
         // Out of the trash.

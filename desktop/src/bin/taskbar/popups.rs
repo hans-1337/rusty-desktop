@@ -390,12 +390,7 @@ impl Taskbar {
                 app.start();
                 self.close_popup();
             }
-            let pinned = self
-                .config
-                .taskbar
-                .pinned
-                .iter()
-                .any(|pinned| *pinned == app.id);
+            let pinned = self.config.taskbar.pinned.contains(&app.id);
             let label = pin_label(pinned);
             if ui.line("pin", row(), Some("pin"), label, false).left() {
                 self.change_config(|config| toggle_pin(&mut config.taskbar.pinned, &app));

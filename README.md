@@ -31,6 +31,9 @@ replaced by another program.
   (with `ffmpeg`). On battery, they stand still if you want.
 - **Pop-ups** when the volume, brightness, keyboard light or microphone changes, with sounds that you can
   choose, also your own
+- **All windows at a glance** with Win + Tab: live pictures of them, and workspaces to carry them to
+- **Night light** in the evening or always, and dark mode in the evening
+- **Clipboard history** with Win + V. It is never saved to the disk.
 - **Screenshots** like on Windows: a part, a window or the whole screen, with a delay, to the clipboard or
   to a file
 - **Right-click menu** of the desktop, where you choose what is in it: also your own commands
@@ -45,8 +48,13 @@ replaced by another program.
 - **Touchscreen**: tap, scroll and drag with a finger. A long press is a right-click.
 - **Laptop or not**: battery, touchpad and similar things only show up where they exist
 - **Notifications** with buttons, a list, do not disturb, and rules for each app
+- **Phone**: scan a code and send photos and files in both directions, without an app
 - **Settings** for all of that and for wallpaper, colors, displays, mouse and touchpad, sound, battery
-  health and charge limit, language, time and users
+  health and charge limit, language, time and users. Also:
+  - Icon, pointer and font packs: choose the downloaded file, the rest happens by itself
+  - Mobile hotspot, VPN (WireGuard and OpenVPN) and printers
+  - Disks and USB sticks: what takes space, open, eject, erase
+  - Your own keyboard shortcuts, default apps, startup apps, and what is running right now
 - **Its own apps**, each with its own page in Settings as soon as it is installed. They work on other
   desktops as well.
 - English and Czech
@@ -68,10 +76,10 @@ None of them is needed, and other programs can have such a page too: it is one f
 
 ## Install
 
-You need [Rust](https://rustup.rs) and a few libraries. On Arch Linux:
+On an up-to-date Arch Linux, there is nothing to build. These libraries are needed:
 
 ```bash
-sudo pacman -S --needed base-devel rustup git libinput libdisplay-info seatd mesa libxkbcommon xorg-xwayland
+sudo pacman -S --needed libinput libdisplay-info seatd mesa libxkbcommon fontconfig xorg-xwayland
 ```
 
 These are for the taskbar and the Settings app. What is missing just doesn't show up:
@@ -80,7 +88,17 @@ These are for the taskbar and the Settings app. What is missing just doesn't sho
 sudo pacman -S --needed libpulse networkmanager bluez upower power-profiles-daemon noto-fonts breeze-icons kitty xdg-utils shared-mime-info xdg-desktop-portal-gtk
 ```
 
-Then build and install it. The first time, this takes a while:
+Then download it, check that it arrived complete, and install it:
+
+```bash
+curl -LO https://github.com/hans-1337/rusty-desktop/releases/latest/download/rusty-desktop-x86_64.tar.gz
+curl -LO https://github.com/hans-1337/rusty-desktop/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS && tar -xzf rusty-desktop-x86_64.tar.gz
+./rusty-desktop-x86_64/install.sh
+```
+
+On other systems, or to change something, build it yourself. That takes a while the first time and
+also needs [Rust](https://rustup.rs), a C compiler and git:
 
 ```bash
 git clone https://github.com/hans-1337/rusty-desktop
@@ -201,9 +219,13 @@ restart, so `install.sh` offers to install GNOME Keyring, which is small.
 | ----------------------- | -------------------------------------------- |
 | Win                     | Start menu                                   |
 | Win + arrow keys        | Snap, maximize or minimize the window        |
+| Win + Tab               | All windows and workspaces                   |
+| Win + V                 | What was copied before                       |
+| Win + D                 | Show the desktop                             |
+| Win + I                 | Settings                                     |
 | Win + N                 | Notifications                                |
 | Win + T                 | Terminal                                     |
-| Win + Esc               | Lock the screen                              |
+| Win + L, Win + Esc      | Lock the screen                              |
 | Win + Space             | Next keyboard layout                         |
 | Alt + Tab               | Switch windows                               |
 | Print, Win + Shift + S  | Screenshot of a part                         |
@@ -212,8 +234,8 @@ restart, so `install.sh` offers to install GNOME Keyring, which is small.
 | Enter, F2, Delete       | Open, rename or delete what is selected on the desktop |
 | Ctrl + C, X, V, A, Z    | Copy, cut, paste, select everything, undo, also there |
 
-They are in [`data/keybindings.ron`](data/keybindings.ron) and
-[`data/system_actions.ron`](data/system_actions.ron).
+Add your own in **Settings → Desktop → Keyboard shortcuts**. The ones above are in
+[`data/keybindings.ron`](data/keybindings.ron) and [`data/system_actions.ron`](data/system_actions.ron).
 
 ## Change it
 

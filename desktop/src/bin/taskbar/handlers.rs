@@ -259,11 +259,11 @@ impl Touched for Taskbar {
             PointerEventKind::Release { button: code, .. } => input.release = button(*code),
             PointerEventKind::Axis { vertical, .. } => {
                 let (pixels, wheel) = scroll(vertical);
-                if pixels != 0.0 {
-                    if let Some(view) = self.view(target) {
-                        view.memory.scroll(pixels, wheel);
-                        view.needs_draw = true;
-                    }
+                if pixels != 0.0
+                    && let Some(view) = self.view(target)
+                {
+                    view.memory.scroll(pixels, wheel);
+                    view.needs_draw = true;
                 }
             }
             _ => return,
@@ -557,11 +557,11 @@ impl CompositorHandler for Taskbar {
         if let Some(wallpaper) = wallpaper {
             wallpaper.scale = scale as u32;
             self.update_wallpapers();
-        } else if let Some(target) = self.target(surface) {
-            if let Some(view) = self.any_view(target) {
-                view.scale = scale as f32;
-                view.needs_draw = true;
-            }
+        } else if let Some(target) = self.target(surface)
+            && let Some(view) = self.any_view(target)
+        {
+            view.scale = scale as f32;
+            view.needs_draw = true;
         }
     }
 

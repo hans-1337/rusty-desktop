@@ -6,7 +6,7 @@
 //! "Firefox" and run anything. Unless it belongs to an installed app, this asks
 //! the first time, and shows what it would really run.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use desktop::{
     apps::{self, App},
@@ -44,9 +44,9 @@ impl Taskbar {
         entry.open(&self.config.modules);
     }
 
-    pub fn draw_trust(&mut self, ui: &mut Ui, panel: Rect, path: &PathBuf) -> f32 {
+    pub fn draw_trust(&mut self, ui: &mut Ui, panel: Rect, path: &Path) -> f32 {
         // Read again, so that what is shown is also what runs.
-        let entry = Entry::new(path.clone());
+        let entry = Entry::new(path.to_path_buf());
         let Some(app) = &entry.app else {
             self.close_popup();
             return panel.y;

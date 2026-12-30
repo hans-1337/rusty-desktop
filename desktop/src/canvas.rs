@@ -548,6 +548,26 @@ impl Fonts {
     }
 }
 
+/// Asks the system (fontconfig) for a font. It answers with the most similar
+/// one if that font isn't installed.
+fn load_font(pattern: &str) -> Result<FontRef<'static>> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{index}\n%{file}", pattern])
+        .output()
+        .context("Couldn't run fc-match")?;
+    let output = String::from_utf8(output.stdout)?;
+    let (index, file) = output.split_once('\n').context("No font found")?;
+    // The upper bits are for the style of a variable font.
+    let index = index.parse::<u32>().unwrap_or(0) & 0xffff;
+    let opened = File::open(file).with_context(|| format!("Couldn't read {file}"))?;
+    // SAFETY: font files don't change while they are used, updates replace them.
+    let data = unsafe { memmap2::Mmap::map(&opened)? };
+    // Fonts are used until the program ends.
+    let data: &'static memmap2::Mmap = Box::leak(Box::new(data));
+    FontRef::try_from_slice_and_index(data, index)
+        .with_context(|| format!("Couldn't use the font {file}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,24 +635,4 @@ mod tests {
         canvas.put(&part);
         assert_eq!(pixel(&canvas, 0, 0), (255, 0));
     }
-}
-
-/// Asks the system (fontconfig) for a font. It answers with the most similar
-/// one if that font isn't installed.
-fn load_font(pattern: &str) -> Result<FontRef<'static>> {
-    let output = Command::new("fc-match")
-        .args(["-f", "%{index}\n%{file}", pattern])
-        .output()
-        .context("Couldn't run fc-match")?;
-    let output = String::from_utf8(output.stdout)?;
-    let (index, file) = output.split_once('\n').context("No font found")?;
-    // The upper bits are for the style of a variable font.
-    let index = index.parse::<u32>().unwrap_or(0) & 0xffff;
-    let opened = File::open(file).with_context(|| format!("Couldn't read {file}"))?;
-    // SAFETY: font files don't change while they are used, updates replace them.
-    let data = unsafe { memmap2::Mmap::map(&opened)? };
-    // Fonts are used until the program ends.
-    let data: &'static memmap2::Mmap = Box::leak(Box::new(data));
-    FontRef::try_from_slice_and_index(data, index)
-        .with_context(|| format!("Couldn't use the font {file}"))
 }

@@ -1,0 +1,115 @@
+# Tests everything. For a tag like v0.4.0, it also makes a release with programs
+# that are ready to install.
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LIBRARIES: >-
+    base-devel git rustup libinput libdisplay-info seatd mesa libxkbcommon fontconfig
+
+jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed $LIBRARIES
+      - uses: actions/checkout@v5
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+        working-directory: desktop
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: desktop
+      - run: cargo test --locked
+        working-directory: desktop
+      - run: cargo build --release --locked
+        working-directory: desktop
+      - uses: actions/upload-artifact@v5
+        with:
+          name: desktop
+          path: |
+            desktop/target/release/taskbar
+            desktop/target/release/desktop-settings
+            desktop/target/release/rusty-battery
+
+  window-manager-tests:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed $LIBRARIES
+      - uses: actions/checkout@v5
+      - run: cargo test --lib --locked
+
+  window-manager:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed $LIBRARIES
+      - uses: actions/checkout@v5
+      - run: cargo build --release --locked
+      - run: strip target/release/cosmic-comp
+      - uses: actions/upload-artifact@v5
+        with:
+          name: window-manager
+          path: target/release/cosmic-comp
+
+  # Known security problems of the libraries.
+  libraries:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git cargo-audit
+      - uses: actions/checkout@v5
+      - run: cargo audit --file desktop/Cargo.lock
+      - run: cargo audit --file Cargo.lock
+
+  package:
+    needs: [desktop, window-manager]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          path: parts
+      - run: |
+          name=rusty-desktop-x86_64
+          mkdir -p $name/target/release $name/desktop/target/release
+          cp parts/window-manager/cosmic-comp $name/target/release/
+          cp parts/desktop/* $name/desktop/target/release/
+          chmod 755 $name/target/release/* $name/desktop/target/release/*
+          cp -r --parents data session desktop/icons install.sh LICENSE README.md $name/
+          # Tells install.sh that there is nothing to build.
+          echo "$GITHUB_REF_NAME $GITHUB_SHA" > $name/ready-made
+          DESTDIR=$PWD/try $name/install.sh
+          test -x try/usr/local/lib/rusty-desktop/cosmic-comp
+          tar -czf $name.tar.gz $name
+          sha256sum $name.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v5
+        with:
+          name: package
+          path: |
+            rusty-desktop-x86_64.tar.gz
+            SHA256SUMS
+
+  release:
+    needs: [package, window-manager-tests, libraries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: package
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
+            rusty-desktop-x86_64.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
