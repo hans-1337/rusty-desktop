@@ -483,8 +483,17 @@ create_users() {
 }
 
 install_boot_menu() {
+    local id number old
     title "Boot menu"
-    in_new bootctl install --variables=yes
+    in_new bootctl install --variables=no
+    # Tell the firmware where it is. In here, bootctl can't find out the partition.
+    id=$(info "$boot" PARTUUID)
+    number=$(cat "/sys/class/block/${boot##*/}/partition")
+    while read -r old; do
+        efibootmgr --quiet --delete-bootnum --bootnum "$old"
+    done < <(efibootmgr | sed -n "/Linux Boot Manager.*$id/Is/^Boot\([0-9A-F]\{4\}\).*/\1/p")
+    efibootmgr --quiet --create --disk "$(disk_of "$boot")" --part "$number" \
+        --label "Linux Boot Manager" --loader '\EFI\systemd\systemd-bootx64.efi'
     printf 'default arch.conf\ntimeout 3\nconsole-mode max\neditor no\n' >"$new/boot/loader/loader.conf"
     mkdir -p "$new/boot/loader/entries"
     cat >"$new/boot/loader/entries/arch.conf" <<END

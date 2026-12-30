@@ -29,6 +29,8 @@ USER, PASSWORD = "honza", "heslotest"
 # Everything that could go wrong on the way to the new system.
 SECOND, STRANGE = "guest1", ' a:b\\c$"1\' '
 PROMPT = "READY-FOR-MORE> "
+# The new system speaks Czech.
+SUDO = r"\[sudo\][^\n]*: ?"
 MINUTE = 60
 
 iso = pathlib.Path(sys.argv[1]).resolve()
@@ -106,18 +108,18 @@ class Computer:
         self.serial.expect_exact("\n")
         said = ""
         while True:
-            which = self.serial.expect_exact([PROMPT, "[sudo] password for"], timeout=wait)
+            which = self.serial.expect([PROMPT, SUDO], timeout=wait)
             said += self.serial.before
             if which == 0:
                 return said.replace("\r", "").strip()
-            self.serial.expect_exact(":")
             self.serial.sendline(PASSWORD)
 
     def log_in(self, name, password):
-        self.serial.expect_exact("login: ", timeout=4 * MINUTE)
+        self.serial.expect(r"(archiso|test-pc) login: ", timeout=4 * MINUTE)
+        time.sleep(1)
         self.serial.sendline(name)
         if password is not None:
-            self.serial.expect("[Pp]assword: ")
+            self.serial.expect("(Password|Heslo): ")
             self.serial.sendline(password)
         self.serial.expect(r"[$#%] ")
         self.serial.sendline("exec bash --norc")
@@ -126,7 +128,7 @@ class Computer:
 
     def turn_off(self):
         self.serial.sendline("sudo systemctl poweroff || systemctl poweroff")
-        if self.serial.expect_exact([pexpect.EOF, "[sudo] password for"], timeout=3 * MINUTE):
+        if self.serial.expect([pexpect.EOF, SUDO], timeout=3 * MINUTE):
             self.serial.sendline(PASSWORD)
             self.serial.expect_exact(pexpect.EOF, timeout=3 * MINUTE)
         self.serial.close()
@@ -230,6 +232,8 @@ def look_inside(pc):
     failed = pc.run("systemctl --failed --no-legend --plain")
     check("no service failed", not failed, failed)
     for name, command, expected in [
+        ("the firmware knows the boot menu",
+         "efibootmgr | grep \"^Boot$(efibootmgr | sed -n 's/BootCurrent: //p')\" | cut -c11-28", "Linux Boot Manager"),
         ("root", "findmnt -no FSTYPE /", "ext4"),
         ("boot", "findmnt -no FSTYPE /boot", "vfat"),
         ("swap", "swapon --show=NAME --noheadings", "/dev/nvme0n1p2"),
@@ -285,7 +289,7 @@ def set_up_eac(pc):
     say("Setting up the kernel for EAC")
     pc.serial.sendline("sudo eac-setup; echo result $?")
     while True:
-        which = pc.serial.expect([r"\[y/N\] ", r"\[Y/n\] ", r"\[sudo\] password[^:]*:", r"result (\d+)"],
+        which = pc.serial.expect([r"\[y/N\] ", r"\[Y/n\] ", SUDO, r"result (\d+)"],
                                  timeout=15 * MINUTE)
         if which == 3:
             break
@@ -300,7 +304,7 @@ def set_up_eac(pc):
     check("the normal kernel starts with Secure Boot", "enabled" in said, said)
     # It restarts the computer at the end.
     pc.serial.sendline("sudo eac-setup boot")
-    pc.serial.expect("password[^:]*:")
+    pc.serial.expect(SUDO)
     pc.serial.sendline(PASSWORD)
     pc.log_in(USER, PASSWORD)
     said = pc.run("uname -r")
