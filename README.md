@@ -5,6 +5,7 @@ menu, windows that snap to halves and corners. It doesn't need KDE or GNOME, and
 replaced by another program.
 
 ![A live wallpaper, widgets and rexplorer](docs/apps.png)
+![All windows and desktops at a glance with Win+Tab](docs/overview.png)
 ![Dark mode with the Start menu](docs/dark.png)
 ![Light mode with the taskbar on the left side](docs/light-left.png)
 ![Settings: the look of the lock screen](docs/lock-screen.png)
