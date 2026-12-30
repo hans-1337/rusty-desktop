@@ -1,0 +1,43 @@
+# Tries arch.sh: a whole installation in a virtual computer, with pictures.
+name: Arch installation
+on:
+  push:
+    branches: [main, arch-install]
+    paths: [arch.sh, tests/arch-install.py, .github/workflows/arch.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: https://geo.mirror.pkgbuild.com/iso/latest
+
+jobs:
+  mistakes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck arch.sh
+
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf swtpm \
+            libarchive-tools python3-pexpect python3-pil
+          sudo chmod 666 /dev/kvm
+          df -h / /mnt
+      - run: |
+          curl -fsSLO --retry 5 $IMAGE/archlinux-x86_64.iso
+          curl -fsSL --retry 5 $IMAGE/sha256sums.txt | grep ' archlinux-x86_64.iso$' | sha256sum -c
+      - run: /usr/bin/python3 tests/arch-install.py archlinux-x86_64.iso result
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pictures
+          path: |
+            result/*.png
+            result/screen.txt
