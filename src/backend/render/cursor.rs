@@ -722,10 +722,18 @@ pub fn reload_cursors(state: &mut crate::state::State) {
     }
 }
 
-/// The cursor theme name and size: `size` if configured, else `$XCURSOR_*`, else defaults.
+/// The theme from the config. There is one for all seats and for Xwayland.
+static CHOSEN_THEME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn choose_theme(name: Option<String>) {
+    let name = name.filter(|name| !name.is_empty());
+    *CHOSEN_THEME.write().unwrap() = name;
+}
+
+/// The cursor theme name and size: from the config, else `$XCURSOR_*`, else defaults.
 pub fn load_cursor_env(size: Option<u32>) -> (String, u32) {
-    let name = std::env::var("XCURSOR_THEME")
-        .ok()
+    let name = (CHOSEN_THEME.read().unwrap().clone())
+        .or_else(|| std::env::var("XCURSOR_THEME").ok())
         .unwrap_or_else(|| "default".into());
     let size = size
         .filter(|s| *s > 0)

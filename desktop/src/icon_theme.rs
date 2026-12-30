@@ -100,7 +100,7 @@ fn get(name: &str, old: Duration) -> Arc<Theme> {
 }
 
 /// Where themes are installed.
-fn places() -> Vec<PathBuf> {
+pub fn places() -> Vec<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let own = env::var_os("XDG_DATA_HOME")
         .filter(|path| !path.is_empty())

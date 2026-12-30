@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use desktop::{
     config::OnBattery,
     live::{Frame, Player, is_live},
@@ -66,6 +67,10 @@ impl Moving {
         let (width, height) = (frame.width as i32, frame.height as i32);
         let format = wl_shm::Format::Xrgb8888;
         let Ok((buffer, canvas)) = self.pool.create_buffer(width, height, width * 4, format) else {
+            return false;
+        };
+        // The memory can be a bit larger than the picture.
+        let Some(canvas) = canvas.get_mut(..frame.pixels.len()) else {
             return false;
         };
         canvas.copy_from_slice(&frame.pixels);
@@ -178,9 +183,12 @@ impl Taskbar {
     /// The minute is over. Those that stand still may have a clock in them.
     pub fn tick_moving(&mut self) {
         let paused = |wallpaper: &Wallpaper| wallpaper.moving.as_ref().is_some_and(|it| it.paused);
-        if !self.wallpapers.iter().any(paused) {
+        // With seconds, the clock ticks more often than that.
+        let minute = Local::now().timestamp() / 60;
+        if !self.wallpapers.iter().any(paused) || self.moving_minute == minute {
             return;
         }
+        self.moving_minute = minute;
         self.ask_paused();
         self.settle();
     }

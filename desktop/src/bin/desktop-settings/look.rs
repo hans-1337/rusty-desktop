@@ -11,7 +11,7 @@ use desktop::{
     ui::Ui,
 };
 
-use crate::{Settings, rows::Rows};
+use crate::{Settings, pages::Page, rows::Rows};
 
 impl Settings {
     pub fn look_page(&mut self, ui: &mut Ui, rows: &mut Rows) {
@@ -52,14 +52,13 @@ impl Settings {
         rows.title(ui, t("Style", "Styl"));
         let text = t("Round corners", "Zaoblené rohy");
         rows.slider(ui, text, (0.0, 20.0), 1.0, &mut look.corners);
-        let text = t("Font", "Písmo");
-        let help = t("Press Enter to use it", "Potvrďte klávesou Enter");
-        if rows.field(ui, text, help, "Noto Sans", &mut self.texts.font) {
-            look.font = self.texts.font.trim().into();
+        let text = t("Icons, pointer and fonts", "Ikony, ukazatel a písma");
+        if rows.button(ui, text, "", t("Choose", "Vybrat")) {
+            self.open_page(Page::Packs);
         }
-        let text = t("App icons", "Ikony aplikací");
-        if rows.field(ui, text, help, "breeze-dark", &mut self.texts.icon_theme) {
-            look.icon_theme = self.texts.icon_theme.trim().into();
+        let text = t("Dark mode in the evening", "Večer tmavý režim");
+        if rows.button(ui, text, "", t("Set up", "Nastavit")) {
+            self.open_page(Page::Evening);
         }
     }
 }

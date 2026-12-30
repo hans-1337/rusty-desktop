@@ -10,13 +10,20 @@ use crate::{
 };
 use smithay::{
     output::Output,
-    reexports::wayland_server::{Resource, protocol::wl_output::WlOutput},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{Resource, protocol::wl_output::WlOutput},
+    },
     utils::Size,
     wayland::session_lock::{
         LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
+use tracing::warn;
+
+/// How often to look whether the lock screen has arrived.
+const ARRIVING: Duration = Duration::from_millis(50);
 
 impl SessionLockHandler for State {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
@@ -44,6 +51,20 @@ impl SessionLockHandler for State {
             locker.lock();
             None
         } else {
+            // While the screens are off, nothing else wakes the main loop. Each
+            // time it runs, `Shell::update_session_lock` looks whether the lock
+            // screen has arrived.
+            let timer = Timer::from_duration(ARRIVING);
+            let added = (self.common.event_loop_handle).insert_source(timer, |_, _, state| {
+                let shell = state.common.shell.read();
+                match (shell.session_lock.as_ref()).is_some_and(|lock| lock.arriving.is_some()) {
+                    true => TimeoutAction::ToDuration(ARRIVING),
+                    false => TimeoutAction::Drop,
+                }
+            });
+            if let Err(err) = added {
+                warn!(?err, "Failed to watch the lock screen arrive");
+            }
             Some(Arriving::new(locker))
         };
         shell.closing.clear();

@@ -9,11 +9,7 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::process::{CommandExt, ExitStatusExt},
     process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::Duration,
 };
@@ -60,7 +56,7 @@ pub struct Idle {
     waiting: Vec<(Task, ExtIdleNotificationV1, bool)>,
     /// What they were made for.
     waits: Option<(Waits, WlSeat)>,
-    locked: Arc<AtomicBool>,
+    cover: Cover,
 }
 
 impl Idle {
@@ -70,7 +66,7 @@ impl Idle {
             power: globals.bind(qh, 1..=1, ()).ok(),
             waiting: Vec::new(),
             waits: None,
-            locked: Arc::default(),
+            cover: Cover::default(),
         }
     }
 }
@@ -182,20 +178,20 @@ impl Taskbar {
         let Some(command) = Module::Lock.command(&self.config.modules) else {
             return;
         };
-        if self.idle.locked.swap(true, Ordering::SeqCst) {
-            return;
+        let cover = self.idle.cover.clone();
+        if cover.start() {
+            self.close_popup();
+            let cover = cover.clone();
+            thread::spawn(move || {
+                keep_locked(&command, &cover);
+                cover.set(Covered::No);
+            });
         }
-        self.close_popup();
-        let locked = self.idle.locked.clone();
-        let (ready, wait) = mpsc::channel::<()>();
-        thread::spawn(move || {
-            keep_locked(&command, ready);
-            locked.store(false, Ordering::SeqCst);
-        });
+        // Also if somebody locked the screen just before that.
         if let Some(delay) = delay {
             thread::spawn(move || {
-                if wait.recv_timeout(LOCK_TIME) == Err(RecvTimeoutError::Disconnected) {
-                    eprintln!("The lock screen ended before the computer went to sleep");
+                if cover.wait(LOCK_TIME) != Covered::Yes {
+                    eprintln!("The lock screen wasn't there before the computer went to sleep");
                 }
                 drop(delay);
             });
@@ -203,9 +199,51 @@ impl Taskbar {
     }
 }
 
+/// Whether the lock screen hides the desktop already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Covered {
+    #[default]
+    No,
+    /// It is on its way.
+    Soon,
+    Yes,
+}
+
+/// The same, for several threads.
+#[derive(Clone, Default)]
+pub struct Cover(Arc<(Mutex<Covered>, Condvar)>);
+
+impl Cover {
+    fn state(&self) -> MutexGuard<'_, Covered> {
+        self.0.0.lock().unwrap_or_else(|broken| broken.into_inner())
+    }
+
+    /// Returns false if the lock screen is running already.
+    fn start(&self) -> bool {
+        let mut state = self.state();
+        let new = *state == Covered::No;
+        if new {
+            *state = Covered::Soon;
+        }
+        new
+    }
+
+    fn set(&self, covered: Covered) {
+        *self.state() = covered;
+        self.0.1.notify_all();
+    }
+
+    /// Until it isn't on its way anymore, or until `time` is over.
+    fn wait(&self, time: Duration) -> Covered {
+        let coming = |state: &mut Covered| *state == Covered::Soon;
+        let result = self.0.1.wait_timeout_while(self.state(), time, coming);
+        *result.unwrap_or_else(|broken| broken.into_inner()).0
+    }
+}
+
 /// Runs the lock screen until somebody unlocks. If it crashes, the screen stays
 /// locked, but nobody could type a password. So then it starts again.
-fn keep_locked(command: &str, ready: mpsc::Sender<()>) {
+fn keep_locked(command: &str, cover: &Cover) {
     loop {
         // It goes on without the taskbar, and doesn't belong to its programs.
         let child = Command::new("sh")
@@ -224,7 +262,7 @@ fn keep_locked(command: &str, ready: mpsc::Sender<()>) {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if line == "locked" {
                     told = true;
-                    let _ = ready.send(());
+                    cover.set(Covered::Yes);
                 }
             }
         }
@@ -295,5 +333,26 @@ impl Dispatch<ZwlrOutputPowerV1, ()> for Taskbar {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_waits_for_the_lock_screen() {
+        let cover = Cover::default();
+        assert!(cover.start());
+        assert!(!cover.start(), "only one at a time");
+        let other = cover.clone();
+        let sleeping = thread::spawn(move || other.wait(Duration::from_secs(20)));
+        cover.set(Covered::Yes);
+        assert_eq!(sleeping.join().unwrap(), Covered::Yes);
+        // Later delays don't have to wait at all.
+        assert_eq!(cover.wait(Duration::ZERO), Covered::Yes);
+        cover.set(Covered::No);
+        assert!(cover.start());
+        assert_eq!(cover.wait(Duration::from_millis(5)), Covered::Soon);
     }
 }

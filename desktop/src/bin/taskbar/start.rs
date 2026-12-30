@@ -209,8 +209,9 @@ impl Taskbar {
                     }
                 }
                 Some(Recent::File(entry)) => {
-                    entry.open(&self.config.modules);
+                    let entry = entry.clone();
                     self.close_popup();
+                    self.open_entry(&entry, Rect::new(40.0, 40.0, 1.0, 1.0));
                 }
                 None => {}
             }
@@ -789,7 +790,11 @@ impl Taskbar {
             Part::Settings => self.open_settings(""),
             Part::User => self.open_settings("users"),
             Part::Power => self.toggle_shut_down(),
-            part => self.shut_down(part),
+            Part::Lock | Part::Sleep | Part::SignOut | Part::Restart | Part::ShutDown => {
+                self.shut_down(part)
+            }
+            // Someone wrote a part into the file that isn't a button.
+            _ => {}
         }
     }
 
@@ -916,10 +921,11 @@ impl Taskbar {
             Part::Sleep => run("systemctl", &["suspend"]),
             Part::Restart => run("systemctl", &["reboot"]),
             Part::ShutDown => run("systemctl", &["poweroff"]),
-            _ => {
+            Part::SignOut => {
                 let session = env::var("XDG_SESSION_ID").unwrap_or_default();
                 run("loginctl", &["terminate-session", &session])
             }
+            _ => Ok(()),
         });
     }
 }

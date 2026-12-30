@@ -20,8 +20,7 @@ use cosmic_client_toolkit::{
     cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as WindowState,
     screencopy::{
         CaptureFrame, CaptureOptions, CaptureSession, CaptureSource, FailureReason, Formats, Frame,
-        Rect as Damage, ScreencopyFrameData, ScreencopyHandler, ScreencopySessionData,
-        ScreencopyState,
+        ScreencopyFrameData, ScreencopyHandler, ScreencopyState,
     },
     wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::State as Shown,
     workspace::{WorkspaceHandler, WorkspaceState},
@@ -44,24 +43,17 @@ use smithay_client_toolkit::{
             channel::{Event as ChannelEvent, channel},
             timer::{TimeoutAction, Timer},
         },
-        client::{
-            Connection, QueueHandle, WEnum,
-            protocol::{
-                wl_output::{Transform, WlOutput},
-                wl_shm::Format,
-            },
-        },
+        client::{Connection, QueueHandle, WEnum, protocol::wl_output::WlOutput},
     },
     seat::keyboard::Keysym,
     shell::{
         WaylandSurface,
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface},
     },
-    shm::slot::{Buffer, SlotPool},
 };
 use tiny_skia::Pixmap;
 
-use crate::{Taskbar, View};
+use crate::{Taskbar, View, copying::Copy};
 
 /// The large picture in the notification.
 const PREVIEW: (u32, u32) = (2 * 332, 2 * 170);
@@ -102,9 +94,7 @@ pub struct ShotWindow {
 
 struct Copying {
     output: WlOutput,
-    session: CaptureSession,
-    pool: SlotPool,
-    buffer: Option<(Buffer, Format)>,
+    copy: Copy,
     picture: Option<Pixmap>,
 }
 
@@ -135,20 +125,13 @@ impl Taskbar {
         };
         for output in outputs {
             let source = CaptureSource::Output(output.clone());
-            let data = ScreencopySessionData::default();
-            let session =
-                (self.screencopy.capturer()).create_session(&source, options, &self.qh, data);
-            let pool = SlotPool::new(4096, &self.shm);
-            match (session, pool) {
-                (Ok(session), Ok(pool)) => self.shots.copies.push(Copying {
+            match self.start_copy(&source, options) {
+                Ok(copy) => self.shots.copies.push(Copying {
                     output,
-                    session,
-                    pool,
-                    buffer: None,
+                    copy,
                     picture: None,
                 }),
-                (Err(err), _) => return self.screenshot_failed(&err.to_string()),
-                (_, Err(err)) => return self.screenshot_failed(&err.to_string()),
+                Err(err) => return self.screenshot_failed(&err.to_string()),
             }
         }
     }
@@ -165,7 +148,7 @@ impl Taskbar {
     }
 
     /// Where the window in use is, or else the taskbar that was used last.
-    fn active_output(&self) -> Option<WlOutput> {
+    pub fn active_output(&self) -> Option<WlOutput> {
         let mut windows = self.windows.toplevels();
         let active = windows.find(|window| window.state.contains(&WindowState::Activated));
         let output = active.and_then(|window| window.geometry.keys().next().cloned());
@@ -485,7 +468,7 @@ impl Taskbar {
                 Some(Err(err)) => (None, Some(err.to_string())),
                 None => (None, None),
             };
-            let preview = shrink(&picture);
+            let preview = shrink(&picture, PREVIEW);
             sender.send(Saved {
                 preview,
                 file,
@@ -633,11 +616,10 @@ fn free_name(folder: &Path, name: &str) -> PathBuf {
     free.expect("some number is free")
 }
 
-fn shrink(picture: &Pixmap) -> Option<Pixmap> {
+/// So that it fits into `most`, but never larger.
+pub fn shrink(picture: &Pixmap, most: (u32, u32)) -> Option<Pixmap> {
     let (width, height) = (picture.width() as f32, picture.height() as f32);
-    let zoom = (PREVIEW.0 as f32 / width)
-        .min(PREVIEW.1 as f32 / height)
-        .min(1.0);
+    let zoom = (most.0 as f32 / width).min(most.1 as f32 / height).min(1.0);
     // Half the size again and again, or thin lines would get lost.
     let mut small = picture.clone();
     while small.width() as f32 * 0.5 > width * zoom {
@@ -671,46 +653,6 @@ fn halve(picture: &Pixmap) -> Option<Pixmap> {
     Some(half)
 }
 
-/// Makes a picture of what the window manager wrote into memory. A screen can be
-/// mounted on its side, or upside down.
-fn upright(
-    data: &[u8],
-    (width, height): (u32, u32),
-    format: Format,
-    turned: Transform,
-) -> Option<Pixmap> {
-    let sideways = matches!(
-        turned,
-        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
-    );
-    let (w, h) = if sideways {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let mut picture = Pixmap::new(w, h)?;
-    let blue_first = matches!(format, Format::Xrgb8888 | Format::Argb8888);
-    for (index, to) in picture.data_mut().chunks_exact_mut(4).enumerate() {
-        let (x, y) = (index as u32 % w, index as u32 / w);
-        // Where this point of the upright picture is in the memory.
-        let (x, y) = match turned {
-            Transform::_90 => (y, height - 1 - x),
-            Transform::_180 => (width - 1 - x, height - 1 - y),
-            Transform::_270 => (width - 1 - y, x),
-            Transform::Flipped => (width - 1 - x, y),
-            Transform::Flipped90 => (y, x),
-            Transform::Flipped180 => (x, height - 1 - y),
-            Transform::Flipped270 => (width - 1 - y, height - 1 - x),
-            _ => (x, y),
-        };
-        let from = (y as usize * width as usize + x as usize) * 4;
-        let color = data.get(from..from + 4)?;
-        let (red, blue) = if blue_first { (2, 0) } else { (0, 2) };
-        to.copy_from_slice(&[color[red], color[1], color[blue], 255]);
-    }
-    Some(picture)
-}
-
 impl ScreencopyHandler for Taskbar {
     fn screencopy_state(&mut self) -> &mut ScreencopyState {
         &mut self.screencopy
@@ -724,58 +666,31 @@ impl ScreencopyHandler for Taskbar {
         session: &CaptureSession,
         formats: &Formats,
     ) {
+        if self.thumbnail_starts(session, formats) {
+            return;
+        }
         let mut copies = self.shots.copies.iter_mut();
-        let copy = copies.find(|copy| copy.session == *session && copy.buffer.is_none());
-        let Some(copy) = copy else {
+        let Some(copying) = copies.find(|copying| copying.copy.session == *session) else {
             return;
         };
-        let known = [
-            Format::Xrgb8888,
-            Format::Argb8888,
-            Format::Xbgr8888,
-            Format::Abgr8888,
-        ];
-        let format = known
-            .into_iter()
-            .find(|format| formats.shm_formats.contains(format));
-        let (width, height) = formats.buffer_size;
-        let Some(format) = format else {
-            return self.screenshot_failed("unknown colors");
-        };
-        let (w, h) = (width as i32, height as i32);
-        match copy.pool.create_buffer(w, h, w * 4, format) {
-            Ok((buffer, _)) => {
-                let all = Damage {
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                };
-                let data = ScreencopyFrameData::default();
-                (copy.session).capture(buffer.wl_buffer(), &[all], qh, data);
-                copy.buffer = Some((buffer, format));
-            }
-            Err(err) => self.screenshot_failed(&err.to_string()),
+        if let Err(err) = copying.copy.begin(formats, qh) {
+            self.screenshot_failed(&err);
         }
     }
 
     fn ready(&mut self, _: &Connection, _: &QueueHandle<Self>, frame: &CaptureFrame, info: Frame) {
-        let session = frame.session::<ScreencopyFrameData>();
-        let mut copies = self.shots.copies.iter_mut();
-        let Some(copy) = copies.find(|copy| Some(&copy.session) == session.as_ref()) else {
+        let Some(session) = frame.session::<ScreencopyFrameData>() else {
             return;
         };
-        if let Some((buffer, format)) = &copy.buffer {
-            let size = (buffer.stride() as u32 / 4, buffer.height() as u32);
-            let turned = match info.transform {
-                WEnum::Value(turned) => turned,
-                WEnum::Unknown(_) => Transform::Normal,
-            };
-            let format = *format;
-            let data = copy.pool.canvas(buffer);
-            copy.picture = data.and_then(|data| upright(data, size, format, turned));
+        if self.thumbnail_ready(&session, &info) {
+            return;
         }
-        if copy.picture.is_none() {
+        let mut copies = self.shots.copies.iter_mut();
+        let Some(copying) = copies.find(|copying| copying.copy.session == session) else {
+            return;
+        };
+        copying.picture = copying.copy.finish(&info);
+        if copying.picture.is_none() {
             return self.screenshot_failed("no picture");
         }
         if self.shots.copies.iter().all(|copy| copy.picture.is_some()) {
@@ -787,15 +702,22 @@ impl ScreencopyHandler for Taskbar {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &CaptureFrame,
+        frame: &CaptureFrame,
         reason: WEnum<FailureReason>,
     ) {
+        if let Some(session) = frame.session::<ScreencopyFrameData>()
+            && self.thumbnail_failed(&session)
+        {
+            return;
+        }
         self.screenshot_failed(&format!("{reason:?}"));
     }
 
     /// The screen was unplugged.
     fn stopped(&mut self, _: &Connection, _: &QueueHandle<Self>, session: &CaptureSession) {
-        self.shots.copies.retain(|copy| copy.session != *session);
+        if !self.thumbnail_failed(session) {
+            (self.shots.copies).retain(|copying| copying.copy.session != *session);
+        }
     }
 }
 
@@ -804,7 +726,9 @@ impl WorkspaceHandler for Taskbar {
         &mut self.workspaces
     }
 
-    fn done(&mut self) {}
+    fn done(&mut self) {
+        self.overview_changed();
+    }
 }
 
 cosmic_client_toolkit::delegate_screencopy!(Taskbar);
@@ -832,26 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn turned_screens() {
-        // What is in the memory of a turned screen, which shows 1 2 3, 4 5 6.
-        let cases = [
-            (Transform::Normal, (3, 2), [1, 2, 3, 4, 5, 6]),
-            (Transform::_90, (2, 3), [3, 6, 2, 5, 1, 4]),
-            (Transform::_180, (3, 2), [6, 5, 4, 3, 2, 1]),
-            (Transform::_270, (2, 3), [4, 1, 5, 2, 6, 3]),
-            (Transform::Flipped, (3, 2), [3, 2, 1, 6, 5, 4]),
-            (Transform::Flipped180, (3, 2), [4, 5, 6, 1, 2, 3]),
-        ];
-        for (turned, size, reds_in_memory) in cases {
-            let memory: Vec<u8> = (reds_in_memory.iter())
-                .flat_map(|red| [9, 0, *red, 0])
-                .collect();
-            let picture = upright(&memory, size, Format::Xrgb8888, turned).unwrap();
-            assert_eq!(picture, sample(), "{turned:?}");
-        }
-    }
-
-    #[test]
     fn cutting_a_part_out() {
         let picture = sample();
         let part = cut(&picture, Rect::new(1.0, 0.0, 9.0, 9.0), (1.0, 1.0)).unwrap();
@@ -869,9 +773,9 @@ mod tests {
     #[test]
     fn previews_fit() {
         let large = Pixmap::new(3840, 2160).unwrap();
-        let small = shrink(&large).unwrap();
+        let small = shrink(&large, PREVIEW).unwrap();
         assert_eq!((small.width(), small.height()), (604, 340));
-        let small = shrink(&sample()).unwrap();
+        let small = shrink(&sample(), PREVIEW).unwrap();
         assert_eq!((small.width(), small.height()), (3, 2));
     }
 

@@ -106,6 +106,9 @@ pub struct Memory {
     /// Something is moving, so it has to be drawn again for the next picture on
     /// the screen.
     pub moving: bool,
+    /// Even keys that usually do something else, like Super+E, are wanted here.
+    /// It is only true while something on the screen says so.
+    pub wants_all_keys: bool,
     last_run: Option<Instant>,
     /// Tab was pressed: the next text field gets the focus.
     next_field: bool,
@@ -312,6 +315,7 @@ impl<'a> Ui<'a> {
             input.wheel = wheel;
         }
         memory.again = false;
+        memory.wants_all_keys = false;
         memory.hovered = memory.at_mouse();
         if let Some(button) = input.press {
             memory.held = memory.hovered.map(|id| (id, button));

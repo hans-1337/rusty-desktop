@@ -154,11 +154,18 @@ pub struct ScreenFilter {
     pub inverted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_filter: Option<ColorFilter>,
+    /// The night light in percent. It comes from the settings, not from this file.
+    #[serde(skip)]
+    pub night_light: u32,
 }
 
 impl ScreenFilter {
     pub fn is_noop(&self) -> bool {
-        !self.inverted && self.color_filter.is_none()
+        !self.inverted && self.color_filter.is_none() && self.night_light == 0
+    }
+
+    pub fn warmth(&self) -> f32 {
+        self.night_light.min(100) as f32 / 100.0
     }
 }
 
@@ -345,8 +352,12 @@ impl Config {
 
         crate::shell::animation::configure(cosmic_comp_config.animations);
 
+        let mut dynamic_conf = Self::load_dynamic(&xdg);
+        dynamic_conf.accessibility_filter.1.night_light = cosmic_comp_config.night_light;
+        crate::backend::render::cursor::choose_theme(cosmic_comp_config.cursor_theme.clone());
+
         Config {
-            dynamic_conf: Self::load_dynamic(&xdg),
+            dynamic_conf,
             cosmic_conf: cosmic_comp_config,
             cosmic_helper: config,
             settings_context,
@@ -412,6 +423,7 @@ impl Config {
         ScreenFilter {
             inverted: false,
             color_filter: None,
+            night_light: 0,
         }
     }
 
@@ -988,6 +1000,17 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                     state.common.update_config();
                 }
             }
+            "night_light" => {
+                let new = get_config::<u32>(&config, "night_light");
+                let filter = &mut state.common.config.dynamic_conf.accessibility_filter.1;
+                if new != filter.night_light {
+                    filter.night_light = new;
+                    let filter = filter.clone();
+                    if let Err(err) = state.backend.update_screen_filter(&filter) {
+                        warn!(?err, "Failed to apply the night light");
+                    }
+                }
+            }
             "animations" => {
                 let new = get_config::<AnimationConfig>(&config, "animations");
                 state.common.config.cosmic_conf.animations = new;
@@ -1011,6 +1034,14 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                 let new = get_config::<Option<u32>>(&config, "cursor_size");
                 if new != state.common.config.cosmic_conf.cursor_size {
                     state.common.config.cosmic_conf.cursor_size = new;
+                    crate::backend::render::cursor::reload_cursors(state);
+                }
+            }
+            "cursor_theme" => {
+                let new = get_config::<Option<String>>(&config, "cursor_theme");
+                if new != state.common.config.cosmic_conf.cursor_theme {
+                    crate::backend::render::cursor::choose_theme(new.clone());
+                    state.common.config.cosmic_conf.cursor_theme = new;
                     crate::backend::render::cursor::reload_cursors(state);
                 }
             }

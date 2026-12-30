@@ -6,6 +6,7 @@
 //! a card, the next row starts a new one.
 
 use desktop::{
+    apps::App,
     canvas::Rect,
     lang::t,
     panels::{self, Place},
@@ -29,7 +30,7 @@ pub struct Rows {
     pub group_number: usize,
 }
 
-const ROW: f32 = 52.0;
+pub const ROW: f32 = 52.0;
 /// Between the edge of a card and what is on it.
 pub const PAD: f32 = 18.0;
 
@@ -109,9 +110,26 @@ impl Rows {
 
     /// Returns the area for the control.
     pub fn row(&mut self, ui: &mut Ui, text: &str, help: &str, width: f32) -> Rect {
+        self.row_from(ui, 0.0, text, help, width)
+    }
+
+    /// The same for an app, with its icon in front.
+    pub fn app_row(&mut self, ui: &mut Ui, app: &App, help: &str, width: f32) -> Rect {
+        let middle = self.y + ROW / 2.0;
+        let area = self.row_from(ui, 38.0, &app.name, help, width);
+        ui.app_icon(app, (self.x + PAD + 12.0, middle), 24.0);
+        area
+    }
+
+    fn row_from(&mut self, ui: &mut Ui, indent: f32, text: &str, help: &str, width: f32) -> Rect {
         let place = self.divide(ui);
         let width = width.min(place.width * 0.75);
-        let label = Rect::new(place.x, self.y, place.width - width - 12.0, ROW);
+        let label = Rect::new(
+            place.x + indent,
+            self.y,
+            place.width - indent - width - 12.0,
+            ROW,
+        );
         if help.is_empty() {
             ui.text(label, Align::Left, ui.style(TEXT), text);
         } else {
@@ -301,7 +319,11 @@ impl Rows {
         let waiting = ui.flag(name);
         let kind = if waiting { Kind::Accent } else { Kind::Normal };
         let label = match current {
-            _ if waiting => t("Press the keys…", "Stiskněte klávesy…"),
+            _ if waiting => {
+                // Also the ones that the window manager would use.
+                ui.memory.wants_all_keys = true;
+                t("Press the keys…", "Stiskněte klávesy…")
+            }
             "" => t("None", "Žádná"),
             keys => keys,
         };
@@ -317,6 +339,39 @@ impl Rows {
             "BackSpace" | "Delete" => Some(String::new()),
             _ => Some(keys),
         }
+    }
+
+    /// How much of something is used, like a disk. Returns true after a click.
+    pub fn used(
+        &mut self,
+        ui: &mut Ui,
+        icon: &'static str,
+        (text, help): (&str, &str),
+        share: f32,
+        shown: &str,
+    ) -> bool {
+        let whole = Rect::new(self.x, self.y, self.width, ROW);
+        let response = ui.touch(("used", icon, text, self.group), whole);
+        let place = self.divide(ui);
+        ui.icon(icon, (place.x + 8.0, whole.middle().1), 16.0, ui.theme.text);
+        let area = self.row_from(ui, 30.0, text, help, 270.0);
+        // Nearly full is worth a look.
+        let color = match share > 0.9 && icon != "folder" {
+            true => panels::BAD,
+            false => ui.theme.accent,
+        };
+        let bar = Rect::new(area.x, area.middle().1 - 3.0, 120.0, 6.0);
+        ui.meter(bar, share, color);
+        ui.text(area, Align::Right, ui.dim(TEXT), shown);
+        response.left()
+    }
+
+    /// A field that filters what is below it.
+    pub fn filter(&mut self, ui: &mut Ui, text: &mut String, hint: &str) {
+        self.close(ui);
+        let area = Rect::new(self.x, self.y, self.width, 36.0);
+        ui.field(("filter", hint), area, text, hint, false, false);
+        self.y += 50.0;
     }
 
     /// Something that can only be read.

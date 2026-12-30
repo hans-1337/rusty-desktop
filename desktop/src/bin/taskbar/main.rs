@@ -8,7 +8,9 @@
 //! - `popups.rs`: the other small windows, such as volume or calendar
 //! - `desktop_icons.rs`: the files and folders on the desktop
 //! - `desktop_menu.rs`: the menu of a right click on the desktop
+//! - `trust.rs`: asks before a file on the desktop starts something
 //! - `widgets.rs`: clocks and such on the wallpaper
+//! - `copied.rs`: what was copied before, for Super+V
 //! - `osd.rs`: shows the volume and such while it changes
 //! - `screenshot.rs`: pictures of the screen
 //! - `notices.rs`: notifications from apps
@@ -25,6 +27,8 @@
 mod bar;
 mod buttons;
 mod commands;
+mod copied;
+mod copying;
 mod desktop_icons;
 mod desktop_menu;
 mod handlers;
@@ -32,10 +36,12 @@ mod idle;
 mod moving;
 mod notices;
 mod osd;
+mod overview;
 mod popups;
 mod programs;
 mod screenshot;
 mod start;
+mod trust;
 mod wallpaper;
 mod widgets;
 
@@ -119,11 +125,13 @@ use tiny_skia::Pixmap;
 
 use crate::{
     buttons::{Button, Click, Window, buttons},
+    copied::Copied,
     desktop_icons::DesktopIcons,
     idle::Idle,
     moving::Moving,
     notices::{NoticeWindow, Notices},
     osd::{Change, Osd},
+    overview::Overview,
     popups::{Popup, Side},
     programs::Programs,
     screenshot::{Mode as Shot, Screenshots},
@@ -137,7 +145,7 @@ const POPUP_GAP: f32 = 8.0;
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let Some(command) = arguments.first() {
-        return commands::run(command);
+        return commands::run(command, &arguments[1..]);
     }
 
     let connection = Connection::connect_to_env().context("No Wayland desktop is running")?;
@@ -154,6 +162,7 @@ fn main() -> Result<()> {
     let (pictures, finished_pictures) = channel();
     let (programs, ended_programs) = channel();
     let (frames, finished_frames) = channel();
+    let (arrived, copied_texts) = channel();
 
     let shm = Shm::bind(&globals, &qh)?;
     let mut taskbar = Taskbar {
@@ -174,8 +183,11 @@ fn main() -> Result<()> {
         screencopy: ScreencopyState::new(&globals, &qh),
         workspaces: WorkspaceState::new(&registry, &qh),
         shots: Screenshots::default(),
+        overview: Overview::default(),
         low_batteries: Vec::new(),
         clipboard: Clipboard::new(&globals, &qh),
+        copied: Copied::new(&globals, &qh, arrived),
+        evening: None,
         pool: SlotPool::new(4096, &shm)?,
         shm,
         registry,
@@ -191,6 +203,7 @@ fn main() -> Result<()> {
         pictures,
         frames,
         moving_count: 0,
+        moving_minute: 0,
         widgets: Widgets::default(),
         osd: Osd::default(),
         popup: None,
@@ -272,6 +285,13 @@ fn main() -> Result<()> {
         })
         .map_err(|err| err.error)?;
     handle
+        .insert_source(copied_texts, |event, _, taskbar| {
+            if let ChannelEvent::Msg(text) = event {
+                taskbar.text_copied(text);
+            }
+        })
+        .map_err(|err| err.error)?;
+    handle
         .insert_source(ended_programs, |event, _, taskbar| {
             if let ChannelEvent::Msg(ended) = event {
                 taskbar.program_ended(ended);
@@ -310,9 +330,13 @@ pub struct Taskbar {
     screencopy: ScreencopyState,
     workspaces: WorkspaceState,
     shots: Screenshots,
+    overview: Overview,
     /// Those that the user was warned about.
     low_batteries: Vec<usize>,
     clipboard: Clipboard,
+    copied: Copied,
+    /// Whether it was evening the last time we looked, see `check_evening`.
+    evening: Option<bool>,
     windows: ToplevelInfoState,
     window_manager: ToplevelManagerState,
     layout_state: KeyboardLayoutState,
@@ -329,6 +353,8 @@ pub struct Taskbar {
     /// The same for wallpapers that move, see `moving.rs`.
     frames: Sender<(u64, live::Frame)>,
     moving_count: u64,
+    /// When those that stand still were drawn last, in minutes.
+    moving_minute: i64,
     widgets: Widgets,
     osd: Osd,
     popup: Option<OpenPopup>,
@@ -451,6 +477,7 @@ enum Target {
     Osd,
     Widget(usize),
     Shot(usize),
+    Overview,
 }
 
 /// What a pop-up belongs to.
@@ -491,6 +518,7 @@ impl Taskbar {
     fn refresh(&mut self) {
         if std::mem::take(&mut self.windows_changed) {
             self.update_buttons();
+            self.overview_changed();
         }
         self.update_icons();
         self.update_widgets();
@@ -501,6 +529,7 @@ impl Taskbar {
             Target::Notices,
             Target::Icons,
             Target::Osd,
+            Target::Overview,
         ]);
         let widgets = (0..self.widgets.windows.len()).map(Target::Widget);
         let shots = (0..self.shots.windows.len()).map(Target::Shot);
@@ -547,6 +576,7 @@ impl Taskbar {
             Target::Osd => Some(&mut self.osd.window.as_mut()?.view),
             Target::Widget(index) => Some(&mut self.widgets.windows.get_mut(index)?.view),
             Target::Shot(index) => Some(&mut self.shots.windows.get_mut(index)?.view),
+            Target::Overview => Some(&mut self.overview.window.as_mut()?.view),
         }
     }
 
@@ -592,6 +622,7 @@ impl Taskbar {
                 (Target::Osd, _) => self.draw_osd(&mut ui),
                 (Target::Widget(index), _) => self.draw_widget(&mut ui, index),
                 (Target::Shot(index), _) => self.draw_screenshot(&mut ui, index),
+                (Target::Overview, _) => self.draw_overview(&mut ui),
             }
             let picture = ui.finish();
             self.painter = Some(painter);
@@ -646,7 +677,11 @@ impl Taskbar {
                 None => return,
             },
             // All of it reacts, also between the icons.
-            Target::Icons | Target::Osd | Target::Widget(_) | Target::Shot(_) => return,
+            Target::Icons
+            | Target::Osd
+            | Target::Widget(_)
+            | Target::Shot(_)
+            | Target::Overview => return,
         };
         if *old == panel {
             return;
@@ -689,6 +724,10 @@ impl Taskbar {
             window.view.show(&mut self.pool, &self.qh, surface);
         }
         for window in &mut self.shots.windows {
+            let surface = window.layer.wl_surface();
+            window.view.show(&mut self.pool, &self.qh, surface);
+        }
+        if let Some(window) = &mut self.overview.window {
             let surface = window.layer.wl_surface();
             window.view.show(&mut self.pool, &self.qh, surface);
         }
@@ -842,6 +881,7 @@ impl Taskbar {
         if let Some(window) = &mut self.notice_window {
             window.view.needs_draw = true;
         }
+        self.check_evening();
         self.tick_widgets();
         self.tick_moving();
         let step = if self.config.clock.seconds { 1 } else { 60 };
@@ -896,6 +936,20 @@ impl Taskbar {
             self.open_popup(Popup::Tray(key), bar, area);
         }
         self.redraw_all();
+    }
+
+    /// Night light and dark mode start and end at a time of the day. Who changes
+    /// dark mode by hand keeps it until the next of these times.
+    fn check_evening(&mut self) {
+        let now = self.config.evening.is_now();
+        if self.evening.replace(now) == Some(now) {
+            return;
+        }
+        if self.config.evening.dark_mode && self.config.look.dark != now {
+            self.change_config(|config| config.look.dark = now);
+        } else {
+            cosmic::apply(&self.config);
+        }
     }
 
     pub fn change_config(&mut self, change: impl FnOnce(&mut Config)) {
@@ -962,6 +1016,13 @@ impl Taskbar {
             self.update_programs();
         }
         self.update_idle();
+        if !self.config.copied.on {
+            self.copied.clear();
+        }
+        if self.config.evening != old.evening {
+            self.evening = None;
+            self.check_evening();
+        }
         self.redraw_all();
     }
 
@@ -999,6 +1060,16 @@ impl Taskbar {
                     }
                 };
                 self.toggle(Popup::Notifications, bar, area);
+            }
+            "show-desktop" => self.show_desktop(),
+            "overview" => self.toggle_overview(),
+            "clipboard" => {
+                let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+                self.unhide(bar);
+                // At the end of the bar, like the notifications.
+                let size = self.bars.get(bar).map_or((0.0, 0.0), |bar| bar.view.size);
+                let area = Rect::new(size.0, size.1, 0.0, 0.0);
+                self.toggle(Popup::Clipboard, bar, area);
             }
             "do-not-disturb" => self.change_do_not_disturb(),
             "lock" => self.lock::<()>(None),

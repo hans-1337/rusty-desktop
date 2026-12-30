@@ -29,6 +29,8 @@ pub enum Popup {
     Keyboard,
     Calendar,
     Notifications,
+    /// What was copied before.
+    Clipboard,
     /// The menu of a background app, by `tray::Item::key`.
     Tray(String),
     /// The menu of an app button.
@@ -43,6 +45,8 @@ pub enum Popup {
     Rename(PathBuf),
     /// Asks whether to delete the selected files for good.
     Delete,
+    /// Asks before a file starts something, see `trust.rs`.
+    Trust(PathBuf),
     /// The menu of a widget, by its position in the settings.
     Widget(usize),
     /// Next to the Start menu: sleep, restart and so on.
@@ -54,7 +58,12 @@ impl Popup {
     pub fn is_on_desktop(&self) -> bool {
         matches!(
             self,
-            Popup::Desktop | Popup::File(_) | Popup::Rename(_) | Popup::Delete | Popup::Widget(_)
+            Popup::Desktop
+                | Popup::File(_)
+                | Popup::Rename(_)
+                | Popup::Delete
+                | Popup::Trust(_)
+                | Popup::Widget(_)
         )
     }
 }
@@ -80,10 +89,11 @@ impl Taskbar {
             Popup::File(_) | Popup::Rename(_) => 240.0,
             Popup::Widget(_) => 220.0,
             Popup::Delete => 300.0,
+            Popup::Trust(_) => 340.0,
             Popup::ShutDown => 180.0,
             Popup::Keyboard => 280.0,
             Popup::Calendar => 300.0,
-            Popup::Notifications => 380.0,
+            Popup::Notifications | Popup::Clipboard => 380.0,
             _ => 340.0,
         }
     }
@@ -111,6 +121,7 @@ impl Taskbar {
             Popup::Start => self.draw_start(ui, panel),
             Popup::Calendar => self.draw_calendar(ui, panel),
             Popup::Notifications => self.draw_notice_list(ui, panel),
+            Popup::Clipboard => self.draw_copied(ui, panel),
             Popup::Tray(key) => self.draw_tray_menu(ui, panel, key),
             Popup::App(app) => self.draw_app_menu(ui, panel, app),
             Popup::Bar => self.draw_bar_menu(ui, panel),
@@ -118,6 +129,7 @@ impl Taskbar {
             Popup::File(path) => self.draw_file_menu(ui, panel, path),
             Popup::Rename(path) => self.draw_rename(ui, panel, path),
             Popup::Delete => self.draw_delete(ui, panel),
+            Popup::Trust(path) => self.draw_trust(ui, panel, path),
             Popup::Widget(index) => self.draw_widget_menu(ui, panel, *index),
             Popup::ShutDown => self.draw_shut_down(ui, panel),
             Popup::Keyboard => self.draw_keyboard(ui, panel),

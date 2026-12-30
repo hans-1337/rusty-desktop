@@ -17,6 +17,11 @@
 //! - `panels.rs`: sound, Wi-Fi and battery, for the taskbar and for Settings
 //! - `app_settings.rs`: pages of other apps in the Settings app
 //! - `apps.rs`: finds installed apps and starts them
+//! - `defaults.rs`: which app opens what
+//! - `startup.rs`: apps that start after logging in
+//! - `evening.rs`: night light, and dark mode in the evening
+//! - `shortcuts.rs`: the user's own keyboard shortcuts
+//! - `ini.rs`: changes single lines of files
 //! - `modules.rs`: which parts can be replaced by other programs
 //! - `system/`: sound, network, battery, background apps
 //! - `cosmic.rs`: tells the window manager about our settings
@@ -30,17 +35,23 @@ pub mod canvas;
 pub mod clipboard;
 pub mod config;
 pub mod cosmic;
+pub mod defaults;
+pub mod evening;
 pub mod files;
 mod icon_theme;
 pub mod icons;
+pub mod ini;
 pub mod lang;
 pub mod live;
 pub mod menus;
 pub mod modules;
+pub mod packs;
 pub mod panels;
 pub mod recent;
+pub mod shortcuts;
 pub mod sounds;
 pub mod start_look;
+pub mod startup;
 pub mod system;
 pub mod theme;
 pub mod touch;

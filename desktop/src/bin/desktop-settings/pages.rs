@@ -45,6 +45,18 @@ pub enum Page {
     Users,
     Modules,
     About,
+    Hotspot,
+    Vpn,
+    Phone,
+    Packs,
+    Evening,
+    Clipboard,
+    Shortcuts,
+    Printers,
+    Disks,
+    Tasks,
+    Defaults,
+    Startup,
     /// Of another app: which one, and which of its pages.
     App(usize, usize),
 }
@@ -80,6 +92,18 @@ impl Page {
             "users" => Page::Users,
             "modules" => Page::Modules,
             "about" => Page::About,
+            "hotspot" => Page::Hotspot,
+            "vpn" => Page::Vpn,
+            "phone" => Page::Phone,
+            "packs" => Page::Packs,
+            "nightlight" => Page::Evening,
+            "clipboard" => Page::Clipboard,
+            "shortcuts" => Page::Shortcuts,
+            "printers" => Page::Printers,
+            "disks" => Page::Disks,
+            "tasks" => Page::Tasks,
+            "default-apps" => Page::Defaults,
+            "startup" => Page::Startup,
             _ => Page::Look,
         }
     }
@@ -110,6 +134,21 @@ impl Page {
             Page::Users => ("users", t("Users", "Uživatelé")),
             Page::Modules => ("modules", t("Modules", "Moduly")),
             Page::About => ("info", t("About", "O systému")),
+            Page::Hotspot => ("hotspot", t("Mobile hotspot", "Mobilní hotspot")),
+            Page::Vpn => ("vpn", "VPN"),
+            Page::Phone => ("phone", t("Phone", "Telefon")),
+            Page::Packs => (
+                "packs",
+                t("Icons, pointer and fonts", "Ikony, ukazatel a písma"),
+            ),
+            Page::Evening => ("evening", t("Night light", "Noční světlo")),
+            Page::Clipboard => ("clipboard", t("Clipboard", "Schránka")),
+            Page::Shortcuts => ("shortcuts", t("Keyboard shortcuts", "Klávesové zkratky")),
+            Page::Printers => ("printer", t("Printers", "Tiskárny")),
+            Page::Disks => ("disk", t("Disks", "Disky")),
+            Page::Tasks => ("tasks", t("Running apps", "Spuštěné aplikace")),
+            Page::Defaults => ("apps", t("Default apps", "Výchozí aplikace")),
+            Page::Startup => ("startup", t("Startup apps", "Aplikace po spuštění")),
             Page::App(app, page) => {
                 let app = &APPS[app];
                 let name = app.pages.get(page).map_or("", |page| page.name.get());
@@ -133,9 +172,7 @@ impl Page {
             Page::Look => &[
                 ("Dark mode", "Tmavý režim"),
                 ("Accent color", "Barva zvýraznění"),
-                ("Font", "Písmo"),
                 ("Round corners", "Zaoblené rohy"),
-                ("Icon theme", "Motiv ikon"),
             ],
             Page::Animations => &[
                 ("Opening and closing windows", "Otevírání a zavírání oken"),
@@ -169,6 +206,70 @@ impl Page {
                 ("Print key", "Klávesa Print Screen"),
             ],
             Page::App(..) => &[],
+            Page::Hotspot => &[
+                (
+                    "Share the internet over Wi-Fi",
+                    "Sdílet internet přes Wi-Fi",
+                ),
+                ("Password of the hotspot", "Heslo k hotspotu"),
+            ],
+            Page::Vpn => &[
+                ("Private connection", "Soukromé připojení"),
+                ("WireGuard", "WireGuard"),
+                ("OpenVPN", "OpenVPN"),
+            ],
+            Page::Phone => &[
+                ("Send files to a phone", "Poslat soubory do telefonu"),
+                ("Photos from the phone", "Fotky z telefonu"),
+                ("QR code", "QR kód"),
+            ],
+            Page::Packs => &[
+                ("Icon theme", "Motiv ikon"),
+                ("Mouse pointer", "Ukazatel myši"),
+                ("Font", "Písmo"),
+                ("Install a font", "Nainstalovat písmo"),
+                ("Install icons", "Nainstalovat ikony"),
+            ],
+            Page::Evening => &[
+                ("Warm colors in the evening", "Teplé barvy večer"),
+                ("Blue light", "Modré světlo"),
+                ("Dark mode in the evening", "Večer tmavý režim"),
+            ],
+            Page::Clipboard => &[
+                ("Copied texts", "Zkopírované texty"),
+                ("Clipboard history", "Historie schránky"),
+            ],
+            Page::Shortcuts => &[
+                ("Your own shortcuts", "Vlastní zkratky"),
+                ("Open an app with keys", "Otevřít aplikaci klávesami"),
+            ],
+            Page::Printers => &[
+                ("Add a printer", "Přidat tiskárnu"),
+                ("Print jobs", "Tiskové úlohy"),
+            ],
+            Page::Disks => &[
+                ("What takes space", "Co zabírá místo"),
+                ("Free disk space", "Volné místo na disku"),
+                ("USB sticks", "USB disky"),
+                ("Format a USB stick", "Naformátovat USB disk"),
+            ],
+            Page::Tasks => &[
+                ("Task manager", "Správce úloh"),
+                ("End an app that hangs", "Ukončit zaseknutou aplikaci"),
+                ("Processor use", "Vytížení procesoru"),
+            ],
+            Page::Defaults => &[
+                ("Web browser", "Webový prohlížeč"),
+                ("Open files with", "Otevírat soubory v"),
+                ("E-mail", "E-mail"),
+            ],
+            Page::Startup => &[
+                (
+                    "Start programs with the desktop",
+                    "Spouštět programy s prostředím",
+                ),
+                ("Autostart", "Automatické spuštění"),
+            ],
             Page::Taskbar => &[
                 ("Move items of the taskbar", "Přesunout prvky panelu"),
                 ("Taskbar position", "Umístění panelu"),
@@ -269,15 +370,10 @@ impl Page {
                 ("File manager", "Správce souborů"),
                 ("Lock screen program", "Program na zamykání obrazovky"),
                 ("Screenshot program", "Program na snímky obrazovky"),
-                (
-                    "Start programs with the desktop",
-                    "Spouštět programy s prostředím",
-                ),
             ],
             Page::About => &[
                 ("Processor and memory", "Procesor a paměť"),
                 ("Graphics card", "Grafická karta"),
-                ("Free disk space", "Volné místo na disku"),
                 ("Kernel version", "Verze jádra"),
                 ("IP address", "IP adresa"),
             ],
@@ -295,11 +391,17 @@ pub struct Category {
 
 /// The list on the left side of the window.
 pub fn categories() -> Vec<Category> {
-    let own: [(&str, &str, &[Page]); 8] = [
+    let own: [(&str, &str, &[Page]); 9] = [
         (
             "wifi-2",
             t("Connections", "Připojení"),
-            &[Page::Network, Page::Bluetooth],
+            &[
+                Page::Network,
+                Page::Bluetooth,
+                Page::Hotspot,
+                Page::Vpn,
+                Page::Phone,
+            ],
         ),
         (
             "palette",
@@ -309,6 +411,7 @@ pub fn categories() -> Vec<Category> {
                 Page::Wallpaper,
                 Page::Widgets,
                 Page::LockScreen,
+                Page::Packs,
                 Page::Animations,
             ],
         ),
@@ -319,8 +422,15 @@ pub fn categories() -> Vec<Category> {
                 Page::Taskbar,
                 Page::Start,
                 Page::DesktopMenu,
+                Page::Shortcuts,
+                Page::Clipboard,
                 Page::Screenshot,
             ],
+        ),
+        (
+            "apps",
+            t("Apps", "Aplikace"),
+            &[Page::Defaults, Page::Startup, Page::Tasks],
         ),
         (
             "volume",
@@ -330,7 +440,7 @@ pub fn categories() -> Vec<Category> {
         (
             "display",
             t("Displays and devices", "Obrazovky a zařízení"),
-            &[Page::Displays, Page::Devices],
+            &[Page::Displays, Page::Evening, Page::Devices, Page::Printers],
         ),
         (
             if is_laptop() { "battery" } else { "bolt" },
@@ -345,7 +455,7 @@ pub fn categories() -> Vec<Category> {
         (
             "info",
             t("System", "Systém"),
-            &[Page::Users, Page::Modules, Page::About],
+            &[Page::Users, Page::Disks, Page::Modules, Page::About],
         ),
     ];
     let own = own.map(|(icon, name, pages)| Category {
@@ -482,6 +592,18 @@ impl Settings {
             Page::Widgets => self.widgets_page(ui, &mut rows),
             Page::Feedback => self.feedback_page(ui, &mut rows),
             Page::Screenshot => self.screenshot_page(ui, &mut rows),
+            Page::Hotspot => self.hotspot_page(ui, &mut rows),
+            Page::Vpn => self.vpn_page(ui, &mut rows),
+            Page::Phone => self.phone_page(ui, &mut rows),
+            Page::Packs => self.packs_page(ui, &mut rows),
+            Page::Evening => self.evening_page(ui, &mut rows),
+            Page::Clipboard => self.clipboard_page(ui, &mut rows),
+            Page::Shortcuts => self.shortcuts_page(ui, &mut rows),
+            Page::Printers => self.printers_page(ui, &mut rows),
+            Page::Disks => self.disks_page(ui, &mut rows),
+            Page::Tasks => self.tasks_page(ui, &mut rows),
+            Page::Defaults => self.defaults_page(ui, &mut rows),
+            Page::Startup => self.startup_page(ui, &mut rows),
             Page::App(app, page) => self.app_page(ui, &mut rows, app, page),
             Page::Sound => {
                 let (status, system) = (&mut self.status, &self.system);
@@ -844,6 +966,18 @@ mod tests {
             "displays",
             "devices",
             "users",
+            "hotspot",
+            "vpn",
+            "phone",
+            "packs",
+            "nightlight",
+            "clipboard",
+            "shortcuts",
+            "printers",
+            "disks",
+            "tasks",
+            "default-apps",
+            "startup",
         ] {
             assert_ne!(Page::find(name), Page::Look, "{name}");
         }
@@ -857,7 +991,7 @@ mod tests {
             .collect();
         let different: std::collections::HashSet<_> = pages.iter().collect();
         assert_eq!(different.len(), pages.len());
-        assert_eq!(pages.len(), 23);
+        assert_eq!(pages.len(), 35);
     }
 
     #[test]

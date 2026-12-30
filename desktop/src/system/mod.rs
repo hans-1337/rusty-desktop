@@ -8,14 +8,21 @@
 pub mod about;
 pub mod audio;
 pub mod bluetooth;
+pub mod disks;
 pub mod hardware;
+pub mod hotspot;
 pub mod locale;
 pub mod network;
 pub mod notifications;
+pub mod packages;
+pub mod phone;
 pub mod power;
+pub mod printers;
 pub mod sleep;
+pub mod tasks;
 pub mod tray;
 pub mod users;
+pub mod vpn;
 
 use std::{
     collections::HashMap,

@@ -189,7 +189,7 @@ impl Taskbar {
         let square = thickness - 8.0 + GAP;
         let side = self.config.taskbar.position.is_side();
         match item {
-            Item::Start => square,
+            Item::Start | Item::Overview => square,
             Item::Windows => self.buttons.len() as f32 * square,
             Item::Apps => self.status.tray.len() as f32 * 28.0,
             Item::Keyboard => match self.layout_label() {
@@ -358,6 +358,16 @@ impl Taskbar {
                 if self.notices.any_new() {
                     let dot = Rect::new(x + 2.5, y - 8.5, 7.0, 7.0);
                     ui.fill(dot, 3.5, ui.theme.accent);
+                }
+            }
+            Item::Overview => {
+                let response = ui.touch("overview", touch);
+                ui.highlight(slot.small(), ui.radius(), response);
+                ui.icon("overview", area.middle(), 20.0, ui.theme.text);
+                if response.left() {
+                    self.toggle_overview();
+                } else if response.right() {
+                    self.toggle(Popup::Bar, bar, touch);
                 }
             }
             Item::Desktop => {

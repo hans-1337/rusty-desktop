@@ -37,6 +37,7 @@ pub fn item_name(item: Item) -> &'static str {
         Item::Battery => t("Battery", "Baterie"),
         Item::Clock => t("Clock", "Hodiny"),
         Item::Notifications => t("Notifications", "Oznámení"),
+        Item::Overview => t("Window overview", "Přehled oken"),
         Item::Desktop => t("Show desktop", "Zobrazit plochu"),
         Item::Space => t("Space", "Mezera"),
         Item::Line => t("Line", "Čára"),
@@ -56,6 +57,7 @@ fn item_icon(item: Item) -> &'static str {
         Item::Battery => "battery",
         Item::Clock => "clock",
         Item::Notifications => "bell",
+        Item::Overview => "overview",
         Item::Desktop => "desktop",
         Item::Space => "space",
         Item::Line => "line",
@@ -104,6 +106,10 @@ fn target(bar: Rect, zones: &[ZoneArea], (x, y): (f32, f32)) -> Option<Spot> {
 fn usual_spot(taskbar: &Taskbar, item: Item) -> Spot {
     match item {
         Item::Start => (Zone::Middle, 0),
+        Item::Overview => match taskbar.find(Item::Start) {
+            Some((zone, index)) => (zone, index + 1),
+            None => (Zone::Middle, 0),
+        },
         Item::Windows => (Zone::Middle, taskbar.middle.len()),
         Item::Notifications | Item::Desktop => (Zone::Right, taskbar.right.len()),
         // The clock usually comes last.

@@ -31,6 +31,8 @@ pub struct App {
     pub command: Vec<String>,
     /// It runs inside a terminal, such as htop.
     pub in_terminal: bool,
+    /// The types of files that it opens, like "text/plain".
+    pub kinds: Vec<String>,
     /// How its windows call themselves, if that isn't the `id`.
     window_class: String,
     /// Other words to find it by.
@@ -48,6 +50,7 @@ impl App {
             icon: app_id.into(),
             command: Vec::new(),
             in_terminal: false,
+            kinds: Vec::new(),
             window_class: String::new(),
             keywords: String::new(),
             visible: false,
@@ -65,6 +68,7 @@ impl App {
             icon: String::new(),
             command: vec![program.to_string_lossy().into()],
             in_terminal: false,
+            kinds: Vec::new(),
             window_class: String::new(),
             keywords: "settings nastavení wallpaper tapeta wifi sound zvuk".into(),
             visible: true,
@@ -119,15 +123,23 @@ pub fn find(app_id: &str) -> Option<App> {
     find_in(&folders(), app_id)
 }
 
+/// Whether a ".desktop" file is one of an installed app, or a link to one.
+pub fn is_installed(path: &Path) -> bool {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    folders().iter().any(|folder| {
+        let folder = folder.canonicalize();
+        folder.is_ok_and(|folder| real.starts_with(folder))
+    }) || path.file_stem().is_some_and(|name| name == SETTINGS_ID)
+}
+
 /// The app that a ".desktop" file on the desktop starts. Any file could call
 /// itself "Firefox", so it has to belong to an installed app, or someone made it
 /// executable on purpose.
 pub fn shortcut(path: &Path) -> Option<App> {
     let real = path.canonicalize().ok()?;
-    let installed = folders().iter().any(|folder| {
-        let folder = folder.canonicalize();
-        folder.is_ok_and(|folder| real.starts_with(folder))
-    });
+    let installed = is_installed(path);
     let executable = real.metadata().ok()?.permissions().mode() & 0o111 != 0;
     if !installed && !executable {
         return None;
@@ -244,6 +256,15 @@ fn find_in(folders: &[PathBuf], app_id: &str) -> Option<App> {
         .cloned()
 }
 
+/// Its ".desktop" file.
+pub fn file(id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let files = (folders().into_iter()).map(|folder| folder.join(format!("{id}.desktop")));
+    files.into_iter().find(|file| file.is_file())
+}
+
 fn folders() -> Vec<PathBuf> {
     let user = env::var_os("XDG_DATA_HOME")
         .filter(|path| !path.is_empty())
@@ -294,6 +315,7 @@ fn parse(id: &str, text: &str) -> Option<App> {
             "OnlyShowIn" => app.visible = false,
             "Icon" => app.icon = value.into(),
             "Exec" => app.command = parse_command(value),
+            "MimeType" => app.kinds = value.split_terminator(';').map(str::to_string).collect(),
             "StartupWMClass" => app.window_class = value.into(),
             "Terminal" => app.in_terminal = value == "true",
             // The way for a user to remove an app of the system.

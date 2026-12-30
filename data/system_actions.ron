@@ -14,6 +14,7 @@
     // The programs for these can be chosen in Settings, on the page "Modules".
     Terminal: "taskbar terminal",
     HomeFolder: "taskbar files",
+    WorkspaceOverview: "taskbar overview",
     LockScreen: "taskbar lock",
     Screenshot: "taskbar screenshot",
     WebBrowser: "xdg-open https://",

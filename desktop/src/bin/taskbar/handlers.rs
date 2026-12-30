@@ -86,6 +86,10 @@ impl Taskbar {
         if (self.osd.window.as_ref()).is_some_and(|window| window.layer.wl_surface() == surface) {
             return Some(Target::Osd);
         }
+        let overview = self.overview.window.as_ref();
+        if overview.is_some_and(|window| window.layer.wl_surface() == surface) {
+            return Some(Target::Overview);
+        }
         let bar = (self.bars.iter()).position(|bar| bar.layer.wl_surface() == surface)?;
         Some(Target::Bar(bar))
     }
@@ -119,6 +123,10 @@ impl Taskbar {
         if window.is_some_and(|window| gone(&window.output, &window.layer)) {
             self.osd.window = None;
         }
+        let window = self.overview.window.as_ref();
+        if window.is_some_and(|window| gone(&window.output, &window.layer)) {
+            self.close_overview();
+        }
         let windows = &mut self.shots.windows;
         windows.retain(|window| !gone(&window.output, &window.layer));
         // The rest opens again on another screen.
@@ -131,6 +139,9 @@ impl Taskbar {
     fn key(&mut self, event: &KeyEvent) {
         if !self.shots.windows.is_empty() {
             return self.screenshot_key(event.keysym);
+        }
+        if self.overview.window.is_some() {
+            return self.overview_key(event.keysym);
         }
         let Some(popup) = &self.popup else {
             if self.icons.has_keyboard {
@@ -473,6 +484,12 @@ impl LayerShellHandler for Taskbar {
             window.view.size = (width as f32, height as f32);
             window.view.needs_draw = true;
         }
+        if let Some(window) = self.overview.window.as_mut()
+            && window.layer == *layer
+        {
+            window.view.size = (width as f32, height as f32);
+            window.view.needs_draw = true;
+        }
         if let Some(window) = self.icons.window.as_mut()
             && window.layer == *layer
         {
@@ -607,6 +624,7 @@ impl SeatHandler for Taskbar {
         capability: Capability,
     ) {
         self.clipboard.add_seat(qh, &seat);
+        self.copied.add_seat(qh, &seat);
         match capability {
             Capability::Pointer if self.mouse.is_none() => {
                 let Ok(pointer) = self.seats.get_pointer(qh, &seat) else {

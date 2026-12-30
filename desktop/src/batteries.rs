@@ -19,6 +19,9 @@ pub const SUPPLIES: &str = "/sys/class/power_supply";
 /// Below this, the computer could turn off at any moment.
 pub const DANGER: u32 = 3;
 
+/// In percent, enough for a night and more.
+const SLEEP_RESERVE: u32 = 20;
+
 const FORCE: &str = "force-discharge";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,11 +181,14 @@ pub fn is_stuck(packs: &[Pack]) -> bool {
     })
 }
 
-/// The best one while the computer sleeps, as nobody watches it then.
-pub fn fullest(packs: &[Pack]) -> Option<usize> {
-    (0..packs.len())
-        .filter(|_| packs.len() > 1)
-        .max_by_key(|index| packs[*index].energy)
+/// The one that has to be chosen before the computer sleeps, as nobody watches
+/// the batteries then. A chosen battery isn't charged, even if somebody plugs the
+/// computer in meanwhile. So that is only done if the one in use could get empty.
+pub fn for_sleep(packs: &[Pack], switch_at: u32) -> Option<usize> {
+    let now = packs.iter().position(|pack| pack.discharging)?;
+    let best = (0..packs.len()).max_by_key(|index| packs[*index].energy)?;
+    let could_get_empty = packs[now].level <= switch_at + SLEEP_RESERVE;
+    (best != now && could_get_empty).then_some(best)
 }
 
 #[cfg(test)]
@@ -299,5 +305,16 @@ mod tests {
             toml::from_str::<Settings>(&text).unwrap(),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn a_night_of_sleep() {
+        // The one in use lasts: both can be charged if the cable comes.
+        assert_eq!(for_sleep(&two((80, true), (90, false)), 20), None);
+        assert_eq!(for_sleep(&two((30, true), (90, false)), 20), Some(1));
+        // There is nothing better.
+        assert_eq!(for_sleep(&two((30, true), (10, false)), 20), None);
+        assert_eq!(for_sleep(&two((30, false), (90, false)), 20), None);
+        assert_eq!(for_sleep(&two((5, true), (90, false))[..1], 20), None);
     }
 }

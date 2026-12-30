@@ -30,6 +30,8 @@ use crate::icons;
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
+/// How many folders are searched for an icon.
+const MOST_FOLDERS: u32 = 300;
 const MENU: &str = "com.canonical.dbusmenu";
 
 #[derive(Clone)]
@@ -304,7 +306,8 @@ fn read_icon(all: &HashMap<String, OwnedValue>) -> (Option<Pixmap>, bool) {
     let name = text(all, "IconName");
     if !name.is_empty() {
         let folder = PathBuf::from(text(all, "IconThemePath"));
-        let file = in_folder(&folder, &name, 0).or_else(|| icons::find(&name, "hicolor", 48));
+        let file = in_folder(&folder, &name, 0, &mut { MOST_FOLDERS })
+            .or_else(|| icons::find(&name, "hicolor", 48));
         if let Some(picture) = file.as_ref().and_then(|file| icons::load(file, 48)) {
             let plain = file.is_some_and(|file| file.to_string_lossy().contains("symbolic"));
             return (Some(picture), plain);
@@ -319,11 +322,13 @@ fn read_icon(all: &HashMap<String, OwnedValue>) -> (Option<Pixmap>, bool) {
     (best.and_then(|(w, h, data)| from_argb(w, h, &data)), false)
 }
 
-/// Some apps bring their icons in a folder of their own.
-fn in_folder(folder: &Path, name: &str, depth: u32) -> Option<PathBuf> {
-    if !folder.is_absolute() || name.contains('/') || depth > 4 {
+/// Some apps bring their icons in a folder of their own. `left` is how many
+/// folders may still be searched, it could be the one with everything in it.
+fn in_folder(folder: &Path, name: &str, depth: u32, left: &mut u32) -> Option<PathBuf> {
+    if !folder.is_absolute() || name.contains('/') || depth > 4 || *left == 0 {
         return None;
     }
+    *left -= 1;
     for ending in ["svg", "png"] {
         let file = folder.join(format!("{name}.{ending}"));
         if file.is_file() {
@@ -333,7 +338,7 @@ fn in_folder(folder: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     let folders = folder.read_dir().ok()?.flatten();
     folders
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .find_map(|entry| in_folder(&entry.path(), name, depth + 1))
+        .find_map(|entry| in_folder(&entry.path(), name, depth + 1, left))
 }
 
 /// Pictures come as opacity, red, green, blue.

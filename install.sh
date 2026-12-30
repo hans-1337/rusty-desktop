@@ -73,11 +73,22 @@ for index in 0 1; do
     put 644 "$entry" "${files[5 + index]}"
 done
 
+# A service of the administrator may only run what others can't replace, so not
+# from a folder in somebody's home.
+is_safe() {
+    local path=$1
+    while [ "$(stat -c %u "$path")" = 0 ] && [ -z "$(find "$path" -maxdepth 0 -perm /022)" ]; do
+        [ "$path" = / ] && return
+        path=$(dirname "$path")
+    done
+    return 1
+}
+
 # Laptops with two batteries: changes over before one of them is empty. Only
 # where the hardware lets us choose the battery, ThinkPads do.
 shopt -s nullglob
 batteries=(/sys/class/power_supply/BAT*/charge_behaviour)
-if [ -z "$DESTDIR" ] && [ ${#batteries[@]} -ge 2 ] &&
+if [ -z "$DESTDIR" ] && [ ${#batteries[@]} -ge 2 ] && is_safe "$parts/rusty-battery" &&
     ! grep -L force-discharge "${batteries[@]}" | grep -q .; then
     echo "This computer has two batteries. Turning on the safe switch between them."
     $sudo systemctl daemon-reload

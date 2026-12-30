@@ -6,15 +6,20 @@
 //! - `pages.rs`: the list of pages, and what is on the simple ones
 //! - `apps.rs`: pages of other apps, such as our terminal
 //! - `look.rs`, `wallpaper.rs`, `widgets.rs`, `feedback.rs`, `taskbar.rs`, `start.rs`, `displays.rs`, `devices.rs`, `users.rs`: one page
+//! - `connections.rs`: hotspot, VPN and printers
+//! - `phone.rs`, `disks.rs`, `tasks.rs`, `packs.rs`, `programs.rs`, `shortcuts.rs`, `evening.rs`: what they are called
 //! - this file: the window
 //!
 //! Every change is saved right away to ~/.config/desktop/settings.toml. The
 //! taskbar watches that file, so the change can be seen at once.
 
 mod apps;
+mod connections;
 mod desktop_menu;
 mod devices;
+mod disks;
 mod displays;
+mod evening;
 mod feedback;
 mod lock;
 mod lock_look;
@@ -22,33 +27,45 @@ mod look;
 mod modules;
 mod motion;
 mod notifications;
+mod packs;
 mod pages;
+mod phone;
+mod programs;
 mod rows;
 mod screenshot;
+mod shortcuts;
 mod start;
 mod taskbar;
+mod tasks;
 mod two_batteries;
 mod users;
 mod wallpaper;
 mod widgets;
 
-use std::{collections::HashMap, thread, time::Duration};
+use std::{collections::HashMap, path::PathBuf, thread, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use desktop::{
-    apps::{self as programs, App, SETTINGS_ID},
+    apps::{App, SETTINGS_ID},
     canvas::{Fonts, Rect},
     config::{Config, Spot},
+    defaults::Purpose,
     handle_touch,
     icons::Icons,
     lang::{self, t},
     modules::Module,
+    packs::Pack,
     panels::{BluetoothState, NetworkState},
+    startup,
     system::{
         Event, Status, System,
         about::{self, About},
+        disks::Disk,
+        hotspot::Hotspot,
         locale::{self, Clock},
+        printers::Printers,
+        vpn::Vpn,
     },
     theme::Theme,
     touch::{self, Touch, Touched},
@@ -68,7 +85,7 @@ use smithay_client_toolkit::{
         },
         calloop_wayland_source::WaylandSource,
         client::{
-            Connection, QueueHandle,
+            Connection, Dispatch, Proxy, QueueHandle,
             globals::registry_queue_init,
             protocol::{
                 wl_keyboard::WlKeyboard,
@@ -79,8 +96,14 @@ use smithay_client_toolkit::{
                 wl_touch::WlTouch,
             },
         },
-        protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
-            Shape, WpCursorShapeDeviceV1,
+        protocols::wp::{
+            cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+            keyboard_shortcuts_inhibit::zv1::client::{
+                zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as ShortcutManager,
+                zwp_keyboard_shortcuts_inhibitor_v1::{
+                    Event as AllKeysEvent, ZwpKeyboardShortcutsInhibitorV1 as AllKeys,
+                },
+            },
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -105,7 +128,8 @@ use smithay_client_toolkit::{
 use crate::lock_look::{LockPicture, LockPictures};
 use crate::wallpaper::{Preview, Scenes};
 use crate::{
-    devices::Device, displays::Displays, pages::Page, two_batteries::TwoBatteries, users::Users,
+    devices::Device, disks::Disks, displays::Displays, packs::Packs, pages::Page, phone::Phone,
+    tasks::TaskList, two_batteries::TwoBatteries, users::Users,
 };
 
 const SIZE: (u32, u32) = (1000, 700);
@@ -186,6 +210,14 @@ fn main() -> Result<()> {
         lock_pictures: LockPictures::default(),
         apps: Vec::new(),
         app_texts: HashMap::new(),
+        hotspot: None,
+        phone: Phone::default(),
+        disks: Disks::default(),
+        packs: Packs::default(),
+        tasks: TaskList::default(),
+        seat: None,
+        shortcut_manager: globals.bind(&qh, 1..=1, ()).ok(),
+        all_keys: None,
     };
     settings.open_page(page);
 
@@ -196,7 +228,7 @@ fn main() -> Result<()> {
         let _ = sender.send(Loaded::Clock(locale::clock()));
         let _ = sender.send(Loaded::Zones(locale::time_zones()));
         let _ = sender.send(Loaded::languages());
-        let _ = sender.send(Loaded::Apps(programs::all()));
+        let _ = sender.send(Loaded::Apps(desktop::apps::all()));
     });
 
     WaylandSource::new(connection, queue)
@@ -217,6 +249,7 @@ fn main() -> Result<()> {
                     if settings.page == Page::Power {
                         settings.batteries.done(worked);
                     }
+                    settings.read_page_again();
                     // It may have changed the clock or the language.
                     settings.read_system();
                 }
@@ -328,6 +361,16 @@ pub struct Settings {
     apps: Vec<App>,
     /// What is typed on pages of other apps, by the field.
     app_texts: HashMap<u64, String>,
+    /// `None` until it is known.
+    hotspot: Option<Hotspot>,
+    phone: Phone,
+    disks: Disks,
+    packs: Packs,
+    tasks: TaskList,
+    seat: Option<WlSeat>,
+    shortcut_manager: Option<ShortcutManager>,
+    /// While it exists, keys like Super+E come here.
+    all_keys: Option<AllKeys>,
 }
 
 /// Things to choose from.
@@ -339,6 +382,10 @@ pub struct Lists {
     pub language: String,
     pub ready_languages: Vec<String>,
     pub more_languages: Vec<String>,
+    pub defaults: Vec<(Purpose, String)>,
+    pub startup: Vec<startup::Entry>,
+    pub vpns: Vec<Vpn>,
+    pub printers: Option<Printers>,
 }
 
 pub enum Loaded {
@@ -350,6 +397,17 @@ pub enum Loaded {
     Preview(Preview),
     About(About),
     Lock(LockPicture),
+    Defaults(Vec<(Purpose, String)>),
+    Startup(Vec<startup::Entry>),
+    Vpns(Vec<Vpn>),
+    Hotspot(Hotspot),
+    Printers(Printers),
+    Packs(Vec<Pack>, Vec<String>, Vec<PathBuf>),
+    Installed(Result<Vec<String>, String>),
+    Disks(Vec<Disk>),
+    Largest(Vec<(PathBuf, u64)>),
+    /// A file came from the phone.
+    Arrived(String),
 }
 
 /// What is in the text fields.
@@ -358,8 +416,6 @@ pub struct Texts {
     /// The same for the lock screen.
     pub lock_picture: String,
     pub accent: String,
-    pub font: String,
-    pub icon_theme: String,
     pub date_format: String,
     pub search: String,
     pub layout: String,
@@ -375,6 +431,14 @@ pub struct Texts {
     pub menu_command: String,
     /// The name of a new style for the Start menu.
     pub style: String,
+    /// The last keys can't be a shortcut.
+    pub wrong_keys: bool,
+    /// For one VPN, and the file of a new one.
+    pub vpn_password: String,
+    pub vpn_file: String,
+    /// The name of a USB stick, and a file with a pack.
+    pub label: String,
+    pub pack: String,
 }
 
 impl Texts {
@@ -383,8 +447,6 @@ impl Texts {
             wallpaper: config.look.wallpaper.clone(),
             lock_picture: String::new(),
             accent: config.look.accent.clone(),
-            font: config.look.font.clone(),
-            icon_theme: config.look.icon_theme.clone(),
             date_format: config.clock.date_format.clone(),
             search: String::new(),
             layout: String::new(),
@@ -399,6 +461,11 @@ impl Texts {
             menu_name: String::new(),
             menu_command: String::new(),
             style: String::new(),
+            wrong_keys: false,
+            vpn_password: String::new(),
+            vpn_file: String::new(),
+            label: String::new(),
+            pack: String::new(),
         }
     }
 }
@@ -425,6 +492,28 @@ impl Settings {
             Loaded::Preview(preview) => self.previews.push(preview),
             Loaded::About(about) => self.about = Some(about),
             Loaded::Lock(picture) => self.lock_pictures.loaded(picture),
+            Loaded::Defaults(defaults) => self.lists.defaults = defaults,
+            Loaded::Startup(startup) => self.lists.startup = startup,
+            Loaded::Vpns(vpns) => self.lists.vpns = vpns,
+            Loaded::Hotspot(hotspot) => self.hotspot = Some(hotspot),
+            Loaded::Printers(printers) => self.lists.printers = Some(printers),
+            Loaded::Packs(packs, fonts, downloads) => self.packs.loaded(packs, fonts, downloads),
+            Loaded::Installed(result) => self.pack_installed(result),
+            Loaded::Disks(disks) => self.disks.loaded(disks),
+            Loaded::Largest(largest) => self.disks.largest = Some(largest),
+            Loaded::Arrived(name) => self.phone.arrived.push(name),
+        }
+    }
+
+    /// Something was changed, so the lists of the page may be old.
+    fn read_page_again(&mut self) {
+        match self.page {
+            Page::Hotspot | Page::Vpn | Page::Printers => self.read_connections(),
+            Page::Disks => {
+                self.disks.erasing = None;
+                self.read_disks();
+            }
+            _ => {}
         }
     }
 
@@ -448,6 +537,10 @@ impl Settings {
         if self.page == Page::Bluetooth && page != Page::Bluetooth {
             self.system.search_bluetooth(false);
         }
+        if page != Page::Phone {
+            // Nobody can reach the computer any more.
+            self.phone = Phone::default();
+        }
         self.page = page;
         self.selected_item = None;
         self.selected_part = None;
@@ -467,6 +560,16 @@ impl Settings {
             Page::Devices => self.devices = devices::devices(),
             Page::Users => self.users = Users::read(),
             Page::About => self.read_about(),
+            Page::Defaults => self.read_defaults(),
+            Page::Startup => self.read_startup(),
+            Page::Hotspot | Page::Vpn | Page::Printers => self.read_connections(),
+            Page::Packs => self.read_packs(),
+            Page::Disks => {
+                self.disks = Disks::default();
+                self.read_disks();
+                self.read_largest();
+            }
+            Page::Tasks => self.start_tasks(),
             _ => {}
         }
     }
@@ -502,6 +605,7 @@ impl Settings {
             }
             self.memory = memory;
             self.painter = Some(painter);
+            self.want_all_keys();
             if self.config != before {
                 self.config.save();
                 self.config_changed(&before);
@@ -557,7 +661,12 @@ impl Settings {
                     apps = true;
                     y += 10.0;
                     let label = Rect::new(24.0, y, SIDE - 40.0, 20.0);
-                    ui.text(label, Align::Left, ui.dim(SMALL), t("Apps", "Aplikace"));
+                    ui.text(
+                        label,
+                        Align::Left,
+                        ui.dim(SMALL),
+                        t("Our own apps", "Naše aplikace"),
+                    );
                     y += 24.0;
                 }
                 let open = category.pages.contains(&self.page);
@@ -661,6 +770,21 @@ impl Settings {
         }
     }
 
+    /// While the user chooses a shortcut, the window manager must not use the keys.
+    fn want_all_keys(&mut self) {
+        let wanted = self.memory.wants_all_keys;
+        if !wanted {
+            if let Some(all_keys) = self.all_keys.take() {
+                all_keys.destroy();
+            }
+        } else if self.all_keys.is_none()
+            && let (Some(manager), Some(seat)) = (&self.shortcut_manager, &self.seat)
+        {
+            let surface = self.window.wl_surface();
+            self.all_keys = Some(manager.inhibit_shortcuts(surface, seat, &self.qh, ()));
+        }
+    }
+
     fn key(&mut self, event: &KeyEvent) {
         let (key, text) = key(event, self.modifiers.ctrl);
         let shortcut = shortcut(event, &self.modifiers);
@@ -672,6 +796,33 @@ impl Settings {
                 ..Default::default()
             });
         }
+    }
+}
+
+impl Dispatch<ShortcutManager, ()> for Settings {
+    fn event(
+        _: &mut Self,
+        _: &ShortcutManager,
+        event: <ShortcutManager as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // It has none.
+        let _ = event;
+    }
+}
+
+impl Dispatch<AllKeys, ()> for Settings {
+    /// Whether it works at the moment. The window manager decides that.
+    fn event(
+        _: &mut Self,
+        _: &AllKeys,
+        _: AllKeysEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -892,6 +1043,7 @@ impl SeatHandler for Settings {
         seat: WlSeat,
         capability: Capability,
     ) {
+        self.seat = Some(seat.clone());
         match capability {
             Capability::Pointer if self.mouse.is_none() => {
                 if let Ok(pointer) = self.seats.get_pointer(qh, &seat) {

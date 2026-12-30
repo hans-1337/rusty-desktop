@@ -153,9 +153,13 @@ pub struct CosmicCompConfig {
     pub cursor_shake_to_find: bool,
     /// Cursor size in logical pixels. `None` falls back to `$XCURSOR_SIZE`
     pub cursor_size: Option<u32>,
+    /// The name of the pointer theme. `None` takes `$XCURSOR_THEME`.
+    pub cursor_theme: Option<String>,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
     pub animations: AnimationConfig,
+    /// How warm the colors of the screen are, in percent.
+    pub night_light: u32,
 }
 
 impl Default for CosmicCompConfig {
@@ -195,9 +199,11 @@ impl Default for CosmicCompConfig {
             cursor_hide: CursorHideConfig::default(),
             cursor_shake_to_find: true,
             cursor_size: None,
+            cursor_theme: None,
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
             animations: AnimationConfig::default(),
+            night_light: 0,
         }
     }
 }

@@ -5,7 +5,7 @@
 //!
 //!   rusty-battery            watch the batteries
 //!   rusty-battery status     what it sees and would do, changes nothing
-//!   rusty-battery sleep      use the fullest battery, before going to sleep
+//!   rusty-battery sleep      make sure that the battery lasts, before going to sleep
 //!   rusty-battery release    let the computer decide again
 //!   rusty-battery test       try whether changing over works
 //!   rusty-battery set <true|false> <percent> <true|false>
@@ -19,7 +19,7 @@ use std::{
 };
 
 use desktop::batteries::{
-    Decision, Pack, SUPPLIES, Settings, decide, fullest, is_stuck, packs, plugged_in,
+    Decision, Pack, SUPPLIES, Settings, decide, for_sleep, is_stuck, packs, plugged_in,
 };
 
 /// How often it looks. Reading a few small files is almost nothing.
@@ -180,10 +180,9 @@ fn prepare_sleep() -> Result {
     if !Settings::load().on || plugged_in(supplies()) {
         return release(&packs);
     }
-    match fullest(&packs) {
-        // Otherwise the computer may take the other one again.
+    match for_sleep(&packs, Settings::load().switch_at) {
         Some(best) => use_only(&packs, best),
-        None => Ok(()),
+        None => release(&packs),
     }
 }
 

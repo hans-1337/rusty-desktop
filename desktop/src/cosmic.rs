@@ -3,8 +3,16 @@
 //! Tells the window manager about the settings that concern it: dark mode, the
 //! accent color, keyboard, mouse and touchpad. It reads them from its own files.
 
+use std::{
+    sync::{Mutex, PoisonError},
+    thread,
+};
+
 use crate::{
     config::{Animations, Config, Mouse, Touchpad, config_home, write},
+    modules::installed,
+    shortcuts,
+    system::run,
     theme::{Theme, parse},
 };
 
@@ -42,9 +50,56 @@ pub fn apply(config: &Config) {
     comp("input_touchpad", touchpad(&config.touchpad));
     let size = config.mouse.pointer_size.clamp(16, 96);
     comp("cursor_size", format!("Some({size})"));
+    let theme = Some(&config.look.pointer_theme).filter(|theme| !theme.is_empty());
+    comp("cursor_theme", format!("{theme:?}"));
     let shake = config.mouse.shake_to_find.to_string();
     comp("cursor_shake_to_find", shake);
     comp("animations", animations(&config.animations));
+    comp("night_light", config.evening.warmth().to_string());
+
+    // This file belongs to the window manager's own settings. Without any
+    // shortcuts of ours, one that somebody wrote by hand stays as it is.
+    let path = "com.system76.CosmicSettings.Shortcuts/v1/custom";
+    let old = std::fs::read_to_string(folder.join(path)).unwrap_or_default();
+    if !config.shortcuts.is_empty() || shortcuts::is_ours(&old) {
+        save(path, shortcuts::file(&config.shortcuts));
+    }
+    tell_apps(config, dark);
+}
+
+/// Many apps, like Firefox, look here for dark mode and the pointer. Without
+/// GNOME's list of settings that isn't possible, and nothing happens.
+fn tell_apps(config: &Config, dark: bool) {
+    static LAST: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
+    let scheme = if dark { "prefer-dark" } else { "prefer-light" };
+    let mut settings = vec![
+        ("color-scheme", scheme.to_string()),
+        ("icon-theme", config.look.icon_theme.clone()),
+        (
+            "cursor-size",
+            config.mouse.pointer_size.clamp(16, 96).to_string(),
+        ),
+    ];
+    if !config.look.pointer_theme.is_empty() {
+        settings.push(("cursor-theme", config.look.pointer_theme.clone()));
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed: Vec<_> = (settings.iter())
+        .filter(|setting| !last.contains(setting))
+        .cloned()
+        .collect();
+    *last = settings;
+    if changed.is_empty() || !installed("gsettings") {
+        return;
+    }
+    thread::spawn(move || {
+        for (key, value) in changed {
+            let arguments = ["set", "org.gnome.desktop.interface", key, &value];
+            if let Err(err) = run("gsettings", &arguments) {
+                eprintln!("Couldn't tell other apps about {key}: {err}");
+            }
+        }
+    });
 }
 
 fn animations(animations: &Animations) -> String {

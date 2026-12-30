@@ -22,6 +22,8 @@ uniform float tint;
 
 uniform float invert;
 uniform float color_mode;
+// Night light: 0.0 changes nothing, 1.0 is the warmest.
+uniform float warmth;
 
 void main() {
     vec4 color = texture2D(tex, v_coords);
@@ -82,6 +84,8 @@ void main() {
 
         color.rgb += correction;
     }
+
+    color.rgb *= mix(vec3(1.0), vec3(1.0, 0.62, 0.28), warmth);
 
     // re-multiply
     color.rgb *= color.a;

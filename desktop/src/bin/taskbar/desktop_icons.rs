@@ -367,7 +367,7 @@ impl Taskbar {
         }
 
         if let Some(entry) = open {
-            entry.open(&self.config.modules);
+            self.open_entry(entry, Rect::new(mouse.0, mouse.1, 1.0, 1.0));
         } else if let Some(entry) = menu {
             let area = Rect::new(mouse.0, mouse.1, 1.0, 1.0);
             self.open_file_menu(entry, area);
@@ -424,7 +424,7 @@ impl Taskbar {
         self.open_on_icons(Popup::File(entry.path.clone()), height, area);
     }
 
-    fn open_on_icons(&mut self, popup: Popup, height: f32, area: Rect) {
+    pub fn open_on_icons(&mut self, popup: Popup, height: f32, area: Rect) {
         if let Some(window) = &self.icons.window {
             let layer = window.layer.clone();
             self.open_on_desktop(&layer, popup, height, area);
@@ -785,10 +785,15 @@ impl Taskbar {
     }
 
     fn open_selected(&mut self) {
-        for path in &self.icons.selected {
-            if let Some(entry) = self.icons.entry(path) {
-                entry.open(&self.config.modules);
-            }
+        let grid = self.grid();
+        let places = self.icon_places(&grid);
+        let selected = &self.icons.selected;
+        let entries: Vec<_> = (self.icons.entries.iter().zip(places))
+            .filter(|(entry, _)| selected.contains(&entry.path))
+            .map(|(entry, place)| (entry.clone(), grid.area(place)))
+            .collect();
+        for (entry, area) in entries {
+            self.open_entry(&entry, area);
         }
     }
 

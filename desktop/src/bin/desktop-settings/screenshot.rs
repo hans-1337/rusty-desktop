@@ -61,4 +61,25 @@ impl Settings {
         let text = t("With the mouse pointer", "I s ukazatelem myši");
         rows.switch(ui, text, "", &mut self.config.screenshot.pointer);
     }
+
+    pub fn clipboard_page(&mut self, ui: &mut Ui, rows: &mut Rows) {
+        let copied = &mut self.config.copied;
+        let text = t("Remember copied texts", "Pamatovat si zkopírované texty");
+        let help = t("Win+V shows them", "Ukáže je Win+V");
+        rows.switch(ui, text, help, &mut copied.on);
+        if copied.on {
+            let mut keep = copied.keep as f32;
+            let shown = copied.keep.to_string();
+            let text = t("How many", "Kolik jich");
+            rows.slider_with(ui, text, (5.0, 100.0), 5.0, &mut keep, &shown);
+            copied.keep = keep as usize;
+        }
+        let text = t(
+            "They are never saved to the disk and are gone after you log out. Passwords from \
+             password managers aren't kept, if the manager marks them.",
+            "Nikdy se neukládají na disk a po odhlášení zmizí. Hesla ze správců hesel se \
+             nepamatují, pokud je správce označí.",
+        );
+        rows.text(ui, text);
+    }
 }

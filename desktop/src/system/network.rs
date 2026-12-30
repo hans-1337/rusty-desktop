@@ -161,7 +161,7 @@ fn read(scan: bool) -> Network {
 }
 
 /// Splits a line of nmcli. A ":" inside of a field is written as "\:".
-fn fields(line: &str) -> Vec<String> {
+pub(super) fn fields(line: &str) -> Vec<String> {
     let mut fields = vec![String::new()];
     let mut chars = line.chars();
     while let Some(char) = chars.next() {
@@ -208,31 +208,14 @@ fn parse(list: &str, known: &HashSet<String>) -> Vec<Wifi> {
 /// computer could see the password in its command line.
 fn connect(name: &str, password: &str) -> Result<(), Box<dyn std::error::Error>> {
     let bus = Connection::system()?;
-    let call = |path: &str, interface: &str, method: &str| {
-        bus.call_method(Some(MANAGER), path, Some(interface), method, &())
-    };
-    let get = |path: &OwnedObjectPath, interface: &str| {
-        properties(&bus, MANAGER, path.as_str(), interface).unwrap_or_default()
-    };
-    let is = |value: Option<&OwnedValue>, wanted: u32| matches!(value.map(|value| &**value), Some(Value::U32(number)) if *number == wanted);
-
-    let devices = call(MANAGER_PATH, MANAGER, "GetDevices")?;
-    let devices: Vec<OwnedObjectPath> = devices.body().deserialize()?;
-    let device = devices
-        .iter()
-        .find(|device| {
-            let device = get(device, "org.freedesktop.NetworkManager.Device");
-            is(device.get("DeviceType"), 2)
-        })
-        .ok_or("no Wi-Fi")?;
-
+    let device = wifi_device(&bus)?;
     let wireless = "org.freedesktop.NetworkManager.Device.Wireless";
-    let stations = call(device.as_str(), wireless, "GetAllAccessPoints")?;
+    let stations = call(&bus, device.as_str(), wireless, "GetAllAccessPoints")?;
     let stations: Vec<OwnedObjectPath> = stations.body().deserialize()?;
     let station = stations
         .iter()
         .find(|station| {
-            let station = get(station, "org.freedesktop.NetworkManager.AccessPoint");
+            let station = get(&bus, station, "org.freedesktop.NetworkManager.AccessPoint");
             let ssid = station.get("Ssid").and_then(|ssid| ssid.try_clone().ok());
             ssid.and_then(|ssid| Vec::<u8>::try_from(ssid).ok()) == Some(name.into())
         })
@@ -241,6 +224,56 @@ fn connect(name: &str, password: &str) -> Result<(), Box<dyn std::error::Error>>
     // NetworkManager fills in everything else.
     let security = HashMap::from([("psk", Value::from(password))]);
     let settings = HashMap::from([("802-11-wireless-security", security)]);
+    if start(&bus, settings, &device, station)? {
+        return Ok(());
+    }
+    Err(t(
+        "Couldn't connect. Is the password right?",
+        "Nepodařilo se připojit. Je heslo správně?",
+    )
+    .into())
+}
+
+fn call(
+    bus: &Connection,
+    path: &str,
+    interface: &str,
+    method: &str,
+) -> zbus::Result<zbus::Message> {
+    bus.call_method(Some(MANAGER), path, Some(interface), method, &())
+}
+
+fn get(bus: &Connection, path: &OwnedObjectPath, interface: &str) -> HashMap<String, OwnedValue> {
+    properties(bus, MANAGER, path.as_str(), interface).unwrap_or_default()
+}
+
+fn is(value: Option<&OwnedValue>, wanted: u32) -> bool {
+    matches!(value.map(|value| &**value), Some(Value::U32(number)) if *number == wanted)
+}
+
+pub(super) fn wifi_device(bus: &Connection) -> Result<OwnedObjectPath, Box<dyn std::error::Error>> {
+    let devices = call(bus, MANAGER_PATH, MANAGER, "GetDevices")?;
+    let devices: Vec<OwnedObjectPath> = devices.body().deserialize()?;
+    let device = devices.into_iter().find(|device| {
+        let device = get(bus, device, "org.freedesktop.NetworkManager.Device");
+        is(device.get("DeviceType"), 2)
+    });
+    let none = t(
+        "This computer has no Wi-Fi card",
+        "Tento počítač nemá kartu Wi-Fi",
+    );
+    Ok(device.ok_or(none)?)
+}
+
+pub(super) type Settings<'a> = HashMap<&'a str, HashMap<&'a str, Value<'a>>>;
+
+/// Saves a new connection and starts it. If that doesn't work, it isn't kept.
+pub(super) fn start(
+    bus: &Connection,
+    settings: Settings,
+    device: &OwnedObjectPath,
+    station: &OwnedObjectPath,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let reply = bus.call_method(
         Some(MANAGER),
         MANAGER_PATH,
@@ -253,9 +286,13 @@ fn connect(name: &str, password: &str) -> Result<(), Box<dyn std::error::Error>>
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(40) {
         thread::sleep(Duration::from_millis(300));
-        let state = get(&active, "org.freedesktop.NetworkManager.Connection.Active");
+        let state = get(
+            bus,
+            &active,
+            "org.freedesktop.NetworkManager.Connection.Active",
+        );
         if is(state.get("State"), 2) {
-            return Ok(());
+            return Ok(true);
         }
         // It is gone, or on its way out.
         if state.is_empty() || is(state.get("State"), 3) || is(state.get("State"), 4) {
@@ -264,12 +301,8 @@ fn connect(name: &str, password: &str) -> Result<(), Box<dyn std::error::Error>>
     }
     // Don't keep a wrong password.
     let settings = "org.freedesktop.NetworkManager.Settings.Connection";
-    let _ = call(saved.as_str(), settings, "Delete");
-    Err(t(
-        "Couldn't connect. Is the password right?",
-        "Nepodařilo se připojit. Je heslo správně?",
-    )
-    .into())
+    let _ = call(bus, saved.as_str(), settings, "Delete");
+    Ok(false)
 }
 
 #[cfg(test)]

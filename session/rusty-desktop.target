@@ -4,3 +4,6 @@ BindsTo=graphical-session.target
 Before=graphical-session.target
 Wants=graphical-session-pre.target
 After=graphical-session-pre.target
+# The apps from Settings -> Startup apps.
+Wants=xdg-desktop-autostart.target
+Before=xdg-desktop-autostart.target

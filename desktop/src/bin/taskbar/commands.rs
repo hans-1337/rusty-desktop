@@ -7,6 +7,7 @@ use std::{env, fs, os::unix::net::UnixDatagram, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use desktop::{
+    apps::{self, SETTINGS_ID},
     config::{Choice, Config},
     modules::{self, Module},
     system::{
@@ -27,7 +28,7 @@ fn socket() -> PathBuf {
     PathBuf::from(folder).join(format!("taskbar-{}", display.replace('/', "-")))
 }
 
-pub fn run(command: &str) -> Result<()> {
+pub fn run(command: &str, more: &[String]) -> Result<()> {
     match command {
         // The taskbar knows the current state, so it can do these at once, and it
         // shows them on the screen. Keys should also work without it.
@@ -43,8 +44,21 @@ pub fn run(command: &str) -> Result<()> {
                 change(command);
             }
         }
-        "start" | "next-layout" | "notifications" | "do-not-disturb" => {
-            send(command).context("The taskbar isn't running")?
+        "start" | "next-layout" | "notifications" | "do-not-disturb" | "clipboard"
+        | "show-desktop" | "overview" => send(command).context("The taskbar isn't running")?,
+        "tasks" | "settings" => {
+            let page = if command == "tasks" { command } else { "" };
+            if let Some(app) = apps::find(SETTINGS_ID) {
+                app.start_with(&[page]);
+            }
+        }
+        // For keyboard shortcuts from the Settings app.
+        "run" => {
+            let id = more
+                .first()
+                .context("Which app? Like: taskbar run firefox")?;
+            let app = apps::find(id).with_context(|| format!("{id} isn't installed"))?;
+            app.start();
         }
         "terminal" => return Err(modules::become_program(Module::Terminal)),
         "files" => return Err(modules::become_program(Module::Files)),
@@ -65,7 +79,8 @@ pub fn run(command: &str) -> Result<()> {
             }
         }
         _ => bail!(
-            "Usage: taskbar [start | notifications | do-not-disturb | next-layout | volume-up | \
+            "Usage: taskbar [start | notifications | do-not-disturb | clipboard | show-desktop | overview | \
+             tasks | settings | run APP | next-layout | volume-up | \
              volume-down | mute | mute-mic | brightness-up | brightness-down | keyboard-light-up | \
              keyboard-light-down | terminal | files | lock | screenshot | \
              screenshot-window | screenshot-screen]"

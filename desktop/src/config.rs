@@ -22,6 +22,7 @@ pub use crate::start_look::{
 pub struct Config {
     pub language: Language,
     pub look: Look,
+    pub evening: Evening,
     pub animations: Animations,
     pub taskbar: Taskbar,
     pub start: Start,
@@ -35,8 +36,68 @@ pub struct Config {
     pub touchpad: Touchpad,
     pub notifications: Notifications,
     pub screenshot: Screenshot,
+    pub copied: Copied,
+    pub shortcuts: Vec<Shortcut>,
     pub idle: Idle,
     pub modules: Modules,
+}
+
+/// Warmer colors and dark mode, from one time until another.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Evening {
+    pub night_light: NightLight,
+    /// In percent.
+    pub strength: u32,
+    /// Switches to dark mode in the evening, and back in the morning.
+    pub dark_mode: bool,
+    /// Like "20:00".
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NightLight {
+    #[default]
+    Off,
+    Evening,
+    Always,
+}
+
+impl Default for Evening {
+    fn default() -> Self {
+        Evening {
+            night_light: NightLight::Off,
+            strength: 50,
+            dark_mode: false,
+            from: "20:00".into(),
+            to: "07:00".into(),
+        }
+    }
+}
+
+/// What was copied before, see `copied.rs` of the taskbar. It is only kept in
+/// memory, never in a file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Copied {
+    pub on: bool,
+    pub keep: usize,
+}
+
+impl Default for Copied {
+    fn default() -> Self {
+        Copied { on: true, keep: 25 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcut {
+    /// Like "Super+Shift+B".
+    pub keys: String,
+    pub command: String,
 }
 
 /// How windows and menus appear. The window manager does the work.
@@ -349,6 +410,8 @@ pub struct Look {
     pub live_on_battery: OnBattery,
     pub font: String,
     pub icon_theme: String,
+    /// The mouse pointer, or empty for the usual one.
+    pub pointer_theme: String,
     /// How round corners are, in pixels.
     pub corners: f32,
 }
@@ -480,6 +543,8 @@ pub enum Item {
     Battery,
     Clock,
     Notifications,
+    /// All windows next to each other, and the workspaces.
+    Overview,
     /// Hides all windows, and brings them back.
     Desktop,
     /// An empty place.
@@ -489,7 +554,7 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; 14] = [
+    pub const ALL: [Item; 15] = [
         Item::Start,
         Item::Windows,
         Item::Apps,
@@ -501,6 +566,7 @@ impl Item {
         Item::Battery,
         Item::Clock,
         Item::Notifications,
+        Item::Overview,
         Item::Desktop,
         Item::Space,
         Item::Line,
@@ -596,6 +662,8 @@ impl Taskbar {
         ];
         if let Some(items) = self.items.take().filter(|items| *items != old_default) {
             self.right = items;
+            // Who chose the items doesn't expect a new one.
+            self.middle.retain(|item| *item != Item::Overview);
         }
         if self.start_button.take() == Some(false)
             && let Some(spot) = self.find(Item::Start)
@@ -642,6 +710,9 @@ impl Start {
 pub struct DesktopIcons {
     pub on: bool,
     pub size: f32,
+    /// Files that may start something although they aren't installed apps, see
+    /// `trust.rs` of the taskbar.
+    pub trusted: Vec<String>,
 }
 
 impl Default for DesktopIcons {
@@ -649,6 +720,7 @@ impl Default for DesktopIcons {
         DesktopIcons {
             on: true,
             size: 48.0,
+            trusted: Vec::new(),
         }
     }
 }
@@ -918,6 +990,7 @@ impl Default for Look {
             live_on_battery: OnBattery::Still,
             font: "Noto Sans".into(),
             icon_theme: "breeze-dark".into(),
+            pointer_theme: String::new(),
             corners: 8.0,
         }
     }
@@ -934,7 +1007,7 @@ impl Default for Taskbar {
             icon_size: 24.0,
             opacity: 1.0,
             left: Vec::new(),
-            middle: vec![Item::Start, Item::Windows],
+            middle: vec![Item::Start, Item::Overview, Item::Windows],
             right: vec![
                 Item::Apps,
                 Item::Keyboard,
@@ -1046,6 +1119,15 @@ pub fn config_home() -> PathBuf {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| Some(env::home_dir()?.join(".config")))
+        .unwrap_or_else(|| "/tmp".into())
+}
+
+/// Where apps keep files of the user, such as icon themes and fonts.
+pub fn data_home() -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(env::home_dir()?.join(".local/share")))
         .unwrap_or_else(|| "/tmp".into())
 }
 

@@ -6,7 +6,7 @@ use desktop::{
     config::Choice,
     lang::t,
     modules::{Module, installed},
-    ui::{Kind, Ui},
+    ui::Ui,
 };
 
 use crate::{Settings, pages::Page, rows::Rows};
@@ -42,30 +42,6 @@ impl Settings {
         rows.text(ui, text);
         for module in Module::ALL {
             self.module(ui, rows, module);
-        }
-
-        rows.title(ui, t("Start with the desktop", "Spouštět s prostředím"));
-        let mut removed = None;
-        for (index, command) in self.config.modules.also_start.iter().enumerate() {
-            let button = [(t("Remove", "Odebrat"), Kind::Normal)];
-            if rows.buttons(ui, command, &button).is_some() {
-                removed = Some(index);
-            }
-        }
-        if let Some(index) = removed {
-            self.config.modules.also_start.remove(index);
-            ui.memory.again = true;
-        }
-        let text = t("Add a program", "Přidat program");
-        let help = t("Press Enter to add it", "Přidáte ho klávesou Enter");
-        if rows.field(ui, text, help, "nm-applet", &mut self.texts.also_start) {
-            let command = std::mem::take(&mut self.texts.also_start);
-            let command = command.trim().to_string();
-            let list = &mut self.config.modules.also_start;
-            if !list.contains(&command) {
-                list.push(command);
-            }
-            ui.memory.again = true;
         }
     }
 

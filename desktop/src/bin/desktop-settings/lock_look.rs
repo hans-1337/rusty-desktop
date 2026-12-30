@@ -3,7 +3,7 @@
 //! The page about how the lock screen looks. Rusty Lock has its own file for
 //! that, and also draws the pictures on this page.
 
-use std::{env, fs, path::PathBuf, process::Command, thread};
+use std::{env, fs, io::ErrorKind, path::PathBuf, process::Command, thread};
 
 use desktop::{
     canvas::Rect,
@@ -636,7 +636,9 @@ impl LockFile {
     fn load() -> Self {
         LockFile(match fs::read_to_string(Self::path()) {
             Ok(text) => text.parse().ok(),
-            Err(_) => Some(DocumentMut::new()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Some(DocumentMut::new()),
+            // It is there, so it must not be replaced.
+            Err(_) => None,
         })
     }
 
