@@ -2,31 +2,38 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #
 # Installs Arch Linux with Rusty Desktop and all of its apps. Start the computer
-# from the Arch Linux USB stick, connect it to the internet, and run:
+# from the Arch Linux USB stick, connect it to the internet, and prepare the disk.
+# For example, with cfdisk /dev/nvme0n1, make a boot partition of 1 GB with the type
+# "EFI System", one for swap if you want, and one for the rest. Then:
+#
+#   mkfs.fat -F 32 /dev/nvme0n1p1             boot. Not if Windows uses it as well!
+#   mkswap /dev/nvme0n1p2                     swap
+#   swapon /dev/nvme0n1p2
+#   mkfs.ext4 /dev/nvme0n1p3                  the rest
+#   mount /dev/nvme0n1p3 /mnt
+#   mount --mkdir /dev/nvme0n1p1 /mnt/boot
 #
 #   curl -LO https://github.com/hans-1337/rusty-desktop/raw/main/arch.sh
-#   bash arch.sh
+#   bash arch.sh /mnt
 #
-# First it only asks questions. Nothing changes on the disk before you type "yes"
-# at the end, except if you change the partitions yourself in cfdisk.
+# This script never formats anything. It asks a few questions, and starts to
+# install when you type "yes" at the end.
 set -euo pipefail
 
 github=https://github.com/hans-1337
 apps=(rex rexplorer rzip rcode)
-new=/mnt
 log=/tmp/arch-install.log
 # The key that CachyOS signs its packages with, for the kernel for games.
 cachyos_key=882DCFE48E2051D48E2562ABF3B607488DB35A47
 esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
-temporary_rule=$new/etc/sudoers.d/zz-installing
 
 # The answers to the questions. An empty one means no.
-layouts="" boot="" root="" swap="" keep_boot="" host="" zone=""
-want_eac="" want_steam="" want_aur=""
+new="" boot="" root="" layouts="" host="" zone=""
+want_eac="" want_steam="" want_yay="" want_aur=""
 
 packages=(
     # The system
-    base base-devel linux linux-firmware sof-firmware alsa-ucm-conf wireless-regdb
+    base base-devel linux linux-firmware alsa-ucm-conf wireless-regdb
     networkmanager openssh dosfstools e2fsprogs efibootmgr smartmontools
     # What Rusty Desktop needs
     libinput libdisplay-info seatd mesa pixman libxkbcommon fontconfig xorg-xwayland xorg-xrdb
@@ -98,146 +105,82 @@ ask_password() {
 }
 
 info() { lsblk -dnro "$2" "$1"; }
-size_of() { lsblk -dnbro SIZE "$1"; }
-
 disk_of() { echo "/dev/$(info "$1" PKNAME)"; }
-
-# The disk that Arch Linux was started from. It can copy itself to the memory, so
-# the USB stick doesn't have to look busy.
-find_stick() {
-    local id
-    id=$(sed -n 's/.*archisosearchuuid=\([^ ]*\).*/\1/p' /proc/cmdline)
-    stick=$(lsblk -pnro PKNAME,NAME,UUID | awk -v id="$id" 'id != "" && $NF == id {print $1; exit}')
-}
-
-# The partitions that nobody uses right now. Encrypted ones that are open and
-# parts of a RAID have something below them.
-find_partitions() {
-    local name kind
-    partitions=()
-    while read -r name kind; do
-        [ "$kind" = part ] || continue
-        [ "$(disk_of "$name")" != "$stick" ] || continue
-        [ "$(lsblk -nro NAME "$name" | wc -l)" = 1 ] || continue
-        [ -z "$(lsblk -nro MOUNTPOINTS "$name" | tr -d '[:space:]')" ] || continue
-        partitions+=("$name")
-    done < <(lsblk -pnro NAME,TYPE)
-}
+free_mb() { echo $(($(df --output=avail -B1 "$1" | tail -1) / 1000000)); }
 
 # describe PARTITION: its size, what is on it, and on which disk it is
 describe() {
-    printf '%8s  %-12s %-16s %s' "$(info "$1" SIZE)" "$(info "$1" FSTYPE)" "$(lsblk -dno LABEL "$1")" \
-        "$(lsblk -dno MODEL,TRAN "$(disk_of "$1")" | tr -s ' ')"
+    echo "$1  $(info "$1" SIZE) $(info "$1" FSTYPE) on $(lsblk -dno MODEL,TRAN "$(disk_of "$1")" | tr -s ' ')"
 }
 
-show_partitions() {
-    local index
-    echo
-    printf '   %3s  %-16s %8s  %-12s %-16s %s\n' "" Partition Size Contains Name Disk
-    for index in "${!partitions[@]}"; do
-        printf '   %3s  %-16s %s\n' "$((index + 1))" "${partitions[index]}" "$(describe "${partitions[index]}")"
-    done
-    echo
-}
-
-# pick VARIABLE "Question" "default": the number of a partition, 0 for none
-pick() {
-    local number
-    while true; do
-        ask number "$2" "$3" '^[0-9]{1,3}$' "Please type a number from the list."
-        number=$((10#$number))
-        if [ "$number" = 0 ] && [ "$3" = 0 ]; then
-            printf -v "$1" %s ""
-            return
-        fi
-        if [ "$number" -ge 1 ] && [ "$number" -le ${#partitions[@]} ]; then break; fi
-        warn "Please type a number from the list."
-    done
-    printf -v "$1" %s "${partitions[number - 1]}"
-}
-
-show_disks() { lsblk -po NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS,MODEL "$@"; }
-
-change_partitions() {
-    local disk disks
+# Where the new partitions are mounted. Sets new, root and boot.
+ask_mount_point() {
     title "Partitions"
-    find_stick
-    note "You need these partitions on a GPT disk:"
-    note "  boot   1 GB            type \"EFI System\""
-    note "  swap   like your RAM   type \"Linux swap\" (you can leave it out)"
-    note "  root   the rest        type \"Linux filesystem\", for everything else"
+    lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS
     echo
-    show_disks
-    echo
-    while yes_no "Create or change partitions now?" n; do
-        mapfile -t disks < <(lsblk -dpnro NAME,TYPE | awk -v stick="$stick" '$2 == "disk" && $1 != stick {print $1}')
-        ask disk "Which disk? (${disks[*]})" "" '^/dev/[a-z0-9]+$' "It looks like /dev/nvme0n1 or /dev/sda."
-        if [[ " ${disks[*]} " != *" $disk "* ]]; then
-            warn "There is no disk $disk."
-            continue
-        fi
-        cfdisk "$disk" || warn "cfdisk ended with an error."
-        udevadm settle
-        show_disks "$disk"
-    done
-}
-
-choose_partitions() {
-    local gb=1000000000
-    change_partitions
-    find_partitions
-    [ ${#partitions[@]} -ge 2 ] || stop "There have to be at least two free partitions: boot and root."
-    while true; do
-        show_partitions
-        pick boot "Number of the boot partition" ""
-        pick root "Number of the root partition (everything on it gets erased)" ""
-        pick swap "Number of the swap partition, 0 for none" 0
-        if [ "$boot" = "$root" ] || [ "$boot" = "$swap" ] || [ "$root" = "$swap" ]; then
-            warn "Each one has to be a different partition."
-        elif [ "$(size_of "$boot")" -lt $((gb / 2)) ]; then
-            warn "The boot partition is too small. Two kernels need 500 MB, better 1 GB."
-        elif [ "$(size_of "$root")" -lt $((gb * 20)) ]; then
-            warn "The root partition is too small. It needs 20 GB, better much more."
-        elif [ "$(info "$boot" PTTYPE)" != gpt ]; then
-            stop "The disk of $boot has an old partition table (MBR). It has to be GPT."
-        else
-            break
-        fi
-    done
-    ask_keep_boot
-}
-
-# Other systems, like Windows, can start from the same partition.
-ask_keep_boot() {
-    local folder name found="" default=n free arch=
-    keep_boot=
-    [ "$(info "$boot" FSTYPE)" = vfat ] || return 0
-    folder=$(mktemp -d)
-    mount -o ro "$boot" "$folder"
-    while read -r name; do
-        found+="$name "
-        case ${name,,} in
-            # An earlier Arch Linux leaves these.
-            boot | systemd | linux) ;;
-            *) default=y ;;
-        esac
-    done < <(find "$folder/EFI" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)
-    free=$(($(df --output=avail -B1 "$folder" | tail -1) / 1000000))
-    if [ -e "$folder/vmlinuz-linux" ]; then arch=1; fi
-    umount "$folder"
-    rmdir "$folder"
-    [ -n "$found" ] || return 0
-    echo
-    note "Something can already start from the boot partition: $found"
-    note "Windows is called Microsoft here. Keep it if you still want to use another system."
-    if [ -n "$arch" ]; then
-        warn "There is a kernel of another Arch Linux, too. It gets replaced either way, so if you"
-        warn "still need that Arch Linux, stop here with Ctrl+C and use another boot partition."
+    new=${1:-}
+    if [ -z "$new" ]; then
+        ask new "Where did you mount the new root partition?" /mnt '^/.+' "It looks like /mnt."
     fi
-    yes_no "Keep what is there?" "$default" || return 0
-    keep_boot=1
-    [ "$free" -ge 400 ] || stop "Only $free MB are free on $boot, and the kernels need 400 MB. \
-Make some space or another boot partition. Nothing was changed."
+    mountpoint -q "$new" || stop "Nothing is mounted at $new. Format your partitions and mount them first:
+  mount /dev/ROOT /mnt
+  mount --mkdir /dev/BOOT /mnt/boot"
+    new=$(realpath "$new")
+    [[ $new != / && $new != /run/archiso* ]] || stop "$new belongs to the USB stick."
+    check_root
+    check_boot
+    note "root   $(describe "$root")"
+    note "boot   $(describe "$boot")"
+    if [ -n "$(swapon --noheadings)" ]; then
+        swapon --show=NAME,SIZE --noheadings | while read -r line; do note "swap   $line"; done
+    else
+        note "No swap is turned on. If you want one: mkswap /dev/SWAP; swapon /dev/SWAP"
+    fi
+}
+
+check_root() {
+    root=$(findmnt -no SOURCE "$new")
+    [ "$(findmnt -no FSTYPE "$new")" = ext4 ] || stop "$new has to be formatted with ext4: mkfs.ext4 $root"
+    [ "$(info "$root" TYPE)" = part ] || stop "$root is not a normal partition. \
+Encryption, RAID and LVM don't work with this script."
+    if [ -e "$new/usr" ] || [ -e "$new/etc" ]; then
+        stop "There is already a system on $root. This script only installs to an empty partition.
+Everything on it gets erased with:
+  umount -R $new
+  mkfs.ext4 $root
+Then mount both partitions again."
+    fi
+    [ "$(free_mb "$new")" -ge 15000 ] || stop "$root is too small. It needs 15 GB of free space, better much more."
+}
+
+check_boot() {
+    mountpoint -q "$new/boot" || stop "The boot partition is missing. Mount it, too:
+  mount --mkdir /dev/BOOT $new/boot"
+    boot=$(findmnt -no SOURCE "$new/boot")
+    [ "$(findmnt -no FSTYPE "$new/boot")" = vfat ] ||
+        stop "The boot partition has to be formatted with FAT32: mkfs.fat -F 32 $boot"
+    [ "$(info "$boot" TYPE)" = part ] || stop "$boot is not a normal partition."
+    # The firmware only finds the boot partition with the right type.
+    [ "$(info "$boot" PARTTYPE)" = "$esp_type" ] || stop "$boot has the wrong type. In cfdisk $(disk_of "$boot"), \
+the disk has to be a GPT one, and the type of this partition \"EFI System\"."
+    if [ -e "$new/boot/vmlinuz-linux" ]; then
+        warn "There is a kernel of another Arch Linux on $boot. It gets replaced, so if you still"
+        warn "need that Arch Linux, stop here with Ctrl+C and use another boot partition."
+    fi
+    [ "$(free_mb "$new/boot")" -ge 400 ] || stop "Only $(free_mb "$new/boot") MB are free on $boot. \
+The kernels need 400 MB, better 1 GB."
+}
+
+# Laptops have a battery, or their maker wrote it into them.
+is_laptop() {
+    local file
+    case $(cat /sys/class/dmi/id/chassis_type 2>/dev/null) in
+        8 | 9 | 10 | 11 | 14 | 30 | 31 | 32) return 0 ;;
+    esac
+    for file in /sys/class/power_supply/BAT*; do
+        if [ -e "$file" ]; then return 0; fi
+    done
+    return 1
 }
 
 ask_users() {
@@ -274,7 +217,13 @@ ask_users() {
 ask_system() {
     local choice zones=/usr/share/zoneinfo
     title "This computer"
-    ask host "Name of the computer" arch '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$' \
+    kind=desktop
+    if is_laptop; then kind=laptop; fi
+    if ! yes_no "This looks like a $kind. Is that right?" y; then
+        if [ $kind = laptop ]; then kind=desktop; else kind=laptop; fi
+        note "Then it's a $kind."
+    fi
+    ask host "Name of the computer" "arch-$kind" '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$' \
         "Only letters, numbers and - in the middle."
     ask choice "Language: 1 English, 2 Czech" 1 '^[12]$' "Please type 1 or 2."
     language=english locale=en_US.UTF-8
@@ -314,27 +263,23 @@ ask_extras() {
     note "menu, you keep using the normal kernel for everything else."
     if yes_no "Install the kernel for EAC v2?" y; then want_eac=1; else want_eac=; fi
     if yes_no "Install Steam?" y; then want_steam=1; else want_steam=; fi
-    note "These come from the AUR, where users share recipes that Arch doesn't check."
-    if yes_no "Install yay, Claude and Grayjay from the AUR?" y; then want_aur=1; else want_aur=; fi
+    note "In the AUR, users share recipes for programs that Arch doesn't have. Nobody checks them."
+    if yes_no "Install yay, which installs programs from the AUR?" y; then want_yay=1; else want_yay=; fi
+    if yes_no "Install Claude and Grayjay from the AUR?" y; then want_aur=1; else want_aur=; fi
 }
 
 confirm() {
     local index answer
     title "Summary"
-    if [ -n "$keep_boot" ]; then
-        note "boot   the files stay   $boot $(describe "$boot")"
-    else
-        warn "boot   GETS ERASED      $boot $(describe "$boot")"
-    fi
-    warn "root   GETS ERASED      $root $(describe "$root")"
-    if [ -n "$swap" ]; then warn "swap   GETS ERASED      $swap $(describe "$swap")"; fi
-    note "name   $host, $language, $zone, keyboard $layouts"
+    note "root   $(describe "$root")"
+    note "boot   $(describe "$boot")"
+    note "name   $host ($kind), $language, $zone, keyboard $layouts"
     for index in "${!users[@]}"; do
         note "user   ${users[index]}${admins[index]:+ (administrator)}"
     done
-    note "extras ${want_eac:+kernel for EAC v2, }${want_steam:+Steam, }${want_aur:+yay, Claude and Grayjay}"
+    note "extras ${want_eac:+kernel for EAC v2, }${want_steam:+Steam, }${want_yay:+yay, }${want_aur:+Claude, Grayjay}"
     echo
-    read -rp "Type yes to erase these partitions and install: " answer
+    read -rp "Type yes to install: " answer
     [ "$answer" = yes ] || stop "Nothing was installed."
 }
 
@@ -362,33 +307,12 @@ optional() {
     fi
 }
 
-prepare_disks() {
-    local number
-    title "Preparing the partitions"
-    # The firmware only finds the boot partition with the right type.
-    if [ "$(info "$boot" PARTTYPE)" != "$esp_type" ]; then
-        number=$(cat "/sys/class/block/${boot##*/}/partition")
-        sfdisk --part-type "$(disk_of "$boot")" "$number" "$esp_type"
-        udevadm settle
-    fi
-    if [ -z "$keep_boot" ]; then mkfs.fat -F 32 -n BOOT "$boot"; fi
-    mkfs.ext4 -F -q "$root"
-    mount "$root" "$new"
-    # Only root may read it: there is a secret for random numbers on it.
-    mount --mkdir -o umask=0077 "$boot" "$new/boot"
-    # From an earlier Arch Linux. pacman doesn't replace files that it doesn't know.
-    rm -f "$new"/boot/{intel,amd}-ucode.img
-    if [ -n "$swap" ]; then
-        mkswap "$swap"
-        swapon "$swap"
-    fi
-}
-
 # Adds what this hardware needs to the packages.
 detect_hardware() {
     local cards
     cards=$(lspci | grep -Ei 'vga|3d|display' || true)
-    drivers32=()
+    drivers32=() old_nvidia=""
+    if [ $kind = laptop ]; then packages+=(sof-firmware); fi
     if grep -q GenuineIntel /proc/cpuinfo; then packages+=(intel-ucode); fi
     if grep -q AuthenticAMD /proc/cpuinfo; then packages+=(amd-ucode); fi
     if [[ $cards == *Intel* ]]; then
@@ -400,14 +324,15 @@ detect_hardware() {
         drivers32+=(lib32-vulkan-radeon)
     fi
     if [[ $cards == *NVIDIA* ]]; then
-        # The names of the chips since the GTX 16 and RTX 20.
-        if [[ $cards =~ NVIDIA\ Corporation\ (TU|GA|AD|GB)[0-9] ]]; then
+        # The names of the chips: since the GTX 16 and RTX 20, and the GTX 900 and 10.
+        # A card without a name is newer than the list of names.
+        if [[ $cards =~ NVIDIA\ Corporation\ ((TU|GA|AD|GB)[0-9]|Device) ]]; then
             packages+=(nvidia-open nvidia-utils libva-nvidia-driver)
             drivers32+=(lib32-nvidia-utils)
         else
-            warn "This NVIDIA card is too old for the driver in Arch. It gets the free one (nouveau)."
             packages+=(vulkan-nouveau)
             drivers32+=(lib32-vulkan-nouveau)
+            if [[ $cards =~ NVIDIA\ Corporation\ G[MPV][0-9] ]]; then old_nvidia=1; fi
         fi
     fi
     if [ ${#drivers32[@]} = 0 ]; then drivers32=(lib32-vulkan-swrast); fi
@@ -419,6 +344,9 @@ install_system() {
     # An older USB stick doesn't know the newest keys yet.
     systemctl start pacman-init.service 2>/dev/null || true
     pacman -Sy --noconfirm --needed archlinux-keyring
+
+    # From an earlier Arch Linux. pacman doesn't replace files that it doesn't know.
+    rm -f "$new"/boot/{intel,amd}-ucode.img
 
     # These have to be there before the kernel gets installed.
     mkdir -p "$new/etc"
@@ -435,8 +363,13 @@ install_system() {
         df -h "$new/boot"
         return 1
     fi
-    genfstab -U "$new" >>"$new/etc/fstab"
+    # Only root may read the boot partition: there is a secret for random numbers on it.
+    genfstab -U "$new" | sed 's/fmask=[0-7]*,dmask=[0-7]*/fmask=0077,dmask=0077/' >>"$new/etc/fstab"
+    if [[ " ${packages[*]} " == *" nvidia-open "* ]]; then load_nvidia; fi
 }
+
+# The driver has to be there before the login screen starts.
+load_nvidia() { echo nvidia_drm >"$new/etc/modules-load.d/nvidia.conf"; }
 
 set_up_system() {
     title "Language, time and name"
@@ -446,7 +379,7 @@ set_up_system() {
     in_new locale-gen
     echo "LANG=$locale" >"$new/etc/locale.conf"
     echo "$host" >"$new/etc/hostname"
-    sed -i 's/^#\(Color\)$/\1/' "$new/etc/pacman.conf"
+    sed -i 's/^#\(Color\)$/\1/; /^#\[multilib\]$/,/^#Include/s/^#//' "$new/etc/pacman.conf"
 
     # What new users start with.
     local between='","'
@@ -458,18 +391,22 @@ set_up_system() {
         # cz,us gets ["cz","us"]
         echo "layouts = [\"${layouts//,/$between}\"]"
         if [[ $layouts == *,* ]]; then echo 'options = "grp:shifts_toggle"'; fi
+        if [ $kind = desktop ]; then echo "num_lock = true"; fi
     } >"$new/etc/skel/.config/desktop/settings.toml"
 }
 
 create_users() {
-    local index name
+    local index name id
     title "Creating the users"
     install -dm750 "$new/etc/sudoers.d"
     echo "%wheel ALL=(ALL:ALL) ALL" | install -m440 /dev/stdin "$new/etc/sudoers.d/10-wheel"
     for index in "${!users[@]}"; do
         name=${users[index]}
+        # With a home partition of an earlier system, the files stay with their user.
+        id=$(stat -c %u "$new/home/$name" 2>/dev/null || true)
+        if [ "${id:-0}" -lt 1000 ]; then id=; fi
         # shellcheck disable=SC2086 # two words: -G wheel
-        in_new useradd -m -s /bin/bash -c "${full_names[index]}" ${admins[index]:+-G wheel} "$name"
+        in_new useradd -m -s /bin/bash -c "${full_names[index]}" ${id:+-u $id} ${admins[index]:+-G wheel} "$name"
         # Not as an argument: everybody can see those.
         printf '%s:%s\n' "$name" "${passwords[index]}" | in_new chpasswd
         note "$name"
@@ -551,24 +488,25 @@ turn_on_services() {
     in_new systemctl enable NetworkManager.service bluetooth.service power-profiles-daemon.service \
         systemd-timesyncd.service systemd-boot-update.service fstrim.timer
     # The safe switch between two batteries, only for laptops where it works.
-    if [ "$(cat /sys/class/power_supply/BAT*/charge_behaviour 2>/dev/null | grep -c force-discharge)" -ge 2 ]; then
+    if [ $kind = laptop ] &&
+        [ "$(cat /sys/class/power_supply/BAT*/charge_behaviour 2>/dev/null | grep -c force-discharge)" -ge 2 ]; then
         in_new systemctl enable rusty-battery.service rusty-battery-sleep.service
     fi
 }
 
 install_steam() {
-    sed -i '/^#\[multilib\]$/,/^#Include/s/^#//' "$new/etc/pacman.conf"
     in_new pacman -Syu --noconfirm --needed "${drivers32[@]}" ttf-liberation steam
 }
 
 # CachyOS is the last source in the list, so everything that Arch has comes from
 # Arch.
 add_cachyos() {
+    if grep -qx '\[cachyos\]' "$new/etc/pacman.conf"; then return; fi
     in_new pacman-key --recv-keys "$cachyos_key" --keyserver hkps://keyserver.ubuntu.com
     in_new pacman-key --lsign-key "$cachyos_key"
     cat >>"$new/etc/pacman.conf" <<'END'
 
-# Only for the kernel for Easy Anti-Cheat. Keep it the last one: then, everything
+# For the kernel for Easy Anti-Cheat and drivers for older NVIDIA cards. Keep it the last one: then, everything
 # that Arch Linux has comes from Arch Linux.
 [cachyos]
 SigLevel = Required DatabaseOptional
@@ -577,6 +515,13 @@ Server = https://mirror.cachyos.org/repo/$arch/$repo
 END
     # Brings new keys, and takes back old ones.
     in_new pacman -Sy --noconfirm --needed cachyos-keyring
+}
+
+# Arch only has the driver for newer cards. If this fails, the free one still works.
+install_old_nvidia() {
+    add_cachyos
+    in_new pacman -Syu --noconfirm --needed linux-headers nvidia-580xx-dkms nvidia-580xx-utils
+    load_nvidia
 }
 
 # Everything that can be done now. The rest does eac-setup after the first start,
@@ -667,17 +612,17 @@ clean_up() {
     if [ $result != 0 ]; then
         printf '\n\e[1;31mThe installation stopped at: %s\e[0m\n' "$step"
         note "The lines above and $log say why."
-        note "You can start this script again, it begins anew."
+        note "To try again, format the root partition and mount everything again."
     fi
 }
 
 install_all() {
     local app name
     work=$(mktemp -d)
+    temporary_rule=$new/etc/sudoers.d/zz-installing
     trap clean_up EXIT
     exec > >(tee "$log") 2>&1
 
-    prepare_disks
     detect_hardware
     install_system
     set_up_system
@@ -693,10 +638,12 @@ install_all() {
     optional Allpack install_allpack
     in_new update-desktop-database -q /usr/local/share/applications || true
 
+    if [ -n "$old_nvidia" ]; then optional "Driver for older NVIDIA cards" install_old_nvidia; fi
     if [ -n "$want_steam" ]; then optional Steam install_steam; fi
     if [ -n "$want_eac" ]; then optional "Kernel for EAC v2" install_eac; fi
+    if [ -n "$want_yay" ]; then optional "yay (from the AUR)" install_from_aur yay-bin; fi
     if [ -n "$want_aur" ]; then
-        for name in yay-bin claude-desktop grayjay-bin; do
+        for name in claude-desktop grayjay-bin; do
             optional "$name (from the AUR)" install_from_aur "$name"
         done
     fi
@@ -727,12 +674,6 @@ Turn on UEFI in the firmware settings, and start it again."
     if ! curl -fsI --max-time 20 https://github.com >/dev/null; then
         stop "There is no internet. Plug in a cable, or connect to Wi-Fi with: iwctl"
     fi
-    if mountpoint -q "$new"; then
-        yes_no "Something is still mounted at $new, maybe from an earlier try. Unmount it?" y ||
-            stop "Please unmount $new first."
-        umount -R "$new"
-        swapoff -a
-    fi
 }
 
 main() {
@@ -740,8 +681,8 @@ main() {
     [ -t 0 ] || exec </dev/tty
     printf '\e[1mArch Linux with Rusty Desktop\e[0m\n'
     check_computer
+    ask_mount_point "$@"
     ask_keyboard
-    choose_partitions
     ask_system
     ask_users
     ask_extras
@@ -750,4 +691,4 @@ main() {
     finish
 }
 
-main
+main "$@"

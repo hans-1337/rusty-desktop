@@ -158,20 +158,10 @@ def answer_questions(serial):
         serial.expect_exact(question)
         serial.sendline(text)
 
+    serial.expect_exact("swap   /dev/nvme0n1p2")
     answer("Keyboard layouts", "cz;us")
     answer("Keyboard layouts", "cz,us")
-    answer("change partitions now?", "")
-    serial.expect_exact("/dev/nvme0n1p4")  # the overview
-    serial.expect_exact("My files")
-    answer("Number of the boot partition", "1")
-    answer("Number of the root partition", "1")
-    answer("Number of the swap partition", "2")
-    serial.expect_exact("has to be a different partition")
-    answer("Number of the boot partition", "1")
-    answer("Number of the root partition", "3")
-    answer("Number of the swap partition", "2")
-    serial.expect_exact("Microsoft")
-    answer("Keep what is there?", "")
+    answer("This looks like a desktop. Is that right?", "")
     answer("Name of the computer", "test-pc")
     answer("Language:", "2")
     answer("Time zone", "Europe/Nowhere")
@@ -194,7 +184,8 @@ def answer_questions(serial):
     answer("Set a password for root anyway?", "")
     answer("Install the kernel for EAC v2?", "")
     answer("Install Steam?", "")
-    answer("from the AUR?", "")
+    answer("Install yay", "")
+    answer("Install Claude and Grayjay", "")
     answer("Type yes", "yes")
 
 
@@ -214,7 +205,15 @@ def install():
     pc.run("until curl -fsI https://github.com >/dev/null; do sleep 1; done; curl -O http://10.0.2.2:8000/arch.sh")
 
     say("Installing")
-    pc.serial.sendline("bash arch.sh")
+    for step, complaint in [
+        ("true", "Nothing is mounted at /mnt"),
+        ("mkfs.ext4 -qF /dev/nvme0n1p3; mount /dev/nvme0n1p3 /mnt", "The boot partition is missing"),
+        ("mount --mkdir /dev/nvme0n1p4 /mnt/boot", "has to be formatted with FAT32"),
+    ]:
+        said = pc.run(f"{step}; bash arch.sh /mnt")
+        check(complaint, complaint in said, said)
+    pc.run("umount /mnt/boot; mount /dev/nvme0n1p1 /mnt/boot; mkswap /dev/nvme0n1p2; swapon /dev/nvme0n1p2")
+    pc.serial.sendline("bash arch.sh /mnt")
     answer_questions(pc.serial)
     start = time.monotonic()
     which = pc.serial.expect([r"== Done", r"The installation stopped at[^\r]*"], timeout=50 * MINUTE)
@@ -225,6 +224,8 @@ def install():
     if which:
         sys.exit(1)
     check("every optional part worked", "These didn't work" not in said, said)
+    said = pc.run("bash arch.sh /mnt")
+    check("doesn't install twice", "There is already a system" in said, said)
     # Only so that this test can also look inside.
     pc.run("sed -i 's/ rw$/ rw console=tty0 console=ttyS0,115200/' /mnt/boot/loader/entries/arch.conf")
     pc.turn_off()
@@ -251,6 +252,8 @@ def look_inside(pc):
         ("temporary sudo rule is gone", "sudo ls /etc/sudoers.d", "10-wheel"),
         ("Windows is still there", "sudo cat /boot/EFI/Microsoft/Boot/x", "win"),
         ("other partition", "sudo mount /dev/nvme0n1p4 /mnt; cat /mnt/file; sudo umount /mnt", "precious"),
+        ("boot is private", "stat -c %a /boot", "700"),
+        ("it is a desktop", "grep num_lock ~/.config/desktop/settings.toml", "num_lock = true"),
         ("guide", "stat -c '%U %a' ~/Desktop/Easy*", f"{USER} 644"),
         ("log is private", "stat -c '%U %a' /var/log/arch-install.log", "root 600"),
         ("no passwords in the log", f"sudo grep -c {PASSWORD} /var/log/arch-install.log", "0"),
@@ -258,6 +261,11 @@ def look_inside(pc):
         ("only Arch replaces Arch", "LC_ALL=C pacman -Qi | awk '/^Name/ {n = $3} /^Packager.*[Cc]achy/ {print n}' | xargs",
          "cachyos-eac-signing-key cachyos-keyring linux-cachyos-eac"),
         ("nothing left over", "ls /var/tmp /var/cache | grep -cE 'aur|eac'", "0"),
+        # There is no such card in here, but at least the packages have to fit together.
+        ("driver for NVIDIA", "pacman -Sp nvidia-open nvidia-utils linux-cachyos-eac-nvidia-open >/dev/null; echo $?", "0"),
+        ("driver for older NVIDIA cards",
+         "pacman -Sp linux-headers nvidia-580xx-dkms nvidia-580xx-utils linux-cachyos-eac-nvidia-580xx >/dev/null; "
+         "echo $?", "0"),
         ("AUR", "pacman -Qmq | grep -v debug | xargs", None),
     ]:
         said = pc.run(command)

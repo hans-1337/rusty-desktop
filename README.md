@@ -80,22 +80,35 @@ None of them is needed, and other programs can have such a page too: it is one f
 [arch.sh](arch.sh) installs Arch Linux together with Rusty Desktop, the login screen, all of my apps
 and the drivers. It needs a computer with UEFI and a cable or Wi-Fi.
 
-1. Save your files somewhere else. The root partition gets **erased**.
+1. Save your files somewhere else. Formatting a partition **erases** everything on it.
 2. Put the [Arch Linux image](https://archlinux.org/download/) on a USB stick, turn Secure Boot off
    in the firmware settings (BIOS), and start the computer from the stick.
 3. For Wi-Fi, type `iwctl station wlan0 connect "Name of the Wi-Fi"`. A cable just works.
-4. Then:
+4. Prepare the disk. `lsblk` shows how it is called, here it is `/dev/nvme0n1`. In
+   `cfdisk /dev/nvme0n1`, make a boot partition of 1 GB with the type *EFI System*, one for swap if you
+   want (type *Linux swap*), and one for the rest. Then format and mount them:
+
+```bash
+mkfs.fat -F 32 /dev/nvme0n1p1          # boot. Leave this out if Windows starts from it as well!
+mkswap /dev/nvme0n1p2                  # swap
+swapon /dev/nvme0n1p2
+mkfs.ext4 /dev/nvme0n1p3               # the rest
+mount /dev/nvme0n1p3 /mnt
+mount --mkdir /dev/nvme0n1p1 /mnt/boot
+```
+
+5. Start the script and tell it where the partitions are mounted:
 
 ```bash
 curl -LO https://github.com/hans-1337/rusty-desktop/raw/main/arch.sh
-bash arch.sh
+bash arch.sh /mnt
 ```
 
-It asks for the partitions (boot, root with ext4, swap), the users and their passwords, the language
-and the keyboard. Nothing gets erased before you type `yes` at the end, unless you change the
-partitions yourself. Windows can stay on the same disk.
+The script never formats anything. It checks the partitions, finds out if this is a desktop or a laptop
+and which graphics card it has, and asks for the users and their passwords, the language and the
+keyboard. It starts to install when you type `yes` at the end.
 
-If you want, it also installs Steam and the kernel for games with
+If you want, it also installs Steam, yay and the kernel for games with
 [Easy Anti-Cheat v2](https://wiki.cachyos.org/configuration/easy_anti_cheat/). That one needs a TPM 2.0
 and Secure Boot, so there are a few steps left to do afterwards. They are in a file on the new desktop.
 
