@@ -344,8 +344,11 @@ impl Taskbar {
         self.notices_changed();
     }
 
-    /// One of a screenshot.
+    /// One of a screenshot, or about an update.
     fn use_own_notice(&mut self, notice: &Notice, key: &str) {
+        if self.use_update_notice(notice, key) {
+            return;
+        }
         let Some(file) = &notice.file else {
             return;
         };

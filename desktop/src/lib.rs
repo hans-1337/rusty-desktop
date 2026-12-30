@@ -22,6 +22,7 @@
 //! - `evening.rs`: night light, and dark mode in the evening
 //! - `shortcuts.rs`: the user's own keyboard shortcuts
 //! - `ini.rs`: changes single lines of files
+//! - `updates.rs`: looks for a newer version of the desktop
 //! - `modules.rs`: which parts can be replaced by other programs
 //! - `system/`: sound, network, battery, background apps
 //! - `cosmic.rs`: tells the window manager about our settings
@@ -57,4 +58,5 @@ pub mod system;
 pub mod theme;
 pub mod touch;
 pub mod ui;
+pub mod updates;
 pub mod wayland;

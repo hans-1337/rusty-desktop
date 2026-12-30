@@ -1,0 +1,51 @@
+#!/bin/bash
+# Installs the newest version of the desktop from GitHub, over the old one. Your
+# settings stay. This is what "rusty-desktop --update" runs.
+#
+#   --window   waits at the end, so that the window doesn't close at once
+set -e
+name=rusty-desktop-x86_64
+from=https://github.com/hans-1337/rusty-desktop/releases/latest/download
+# This script is in <prefix>/lib/rusty-desktop.
+parts=$(dirname "$(readlink -f "$0")")
+prefix=$(dirname "$(dirname "$parts")")
+window=$1
+folder=$(mktemp -d)
+
+finish() {
+    local result=$?
+    cd /
+    rm -rf "$folder"
+    if [ "$result" != 0 ]; then
+        printf '\nThat did not work. You can simply try it again later.\n'
+    fi
+    if [ "$window" = --window ]; then
+        read -rp "Press Enter to close this window. " || true
+    fi
+    exit "$result"
+}
+trap finish EXIT
+# The title of the window.
+[ "$window" != --window ] || printf '\033]0;Rusty Desktop\007'
+
+if [ "$(uname -m)" != x86_64 ]; then
+    echo "The ready-made programs are only for x86_64. Please build it yourself, see README.md."
+    exit 1
+fi
+cd "$folder"
+echo "Downloading the newest Rusty Desktop."
+for file in "$name.tar.gz" SHA256SUMS; do
+    curl --fail --location --proto '=https' --proto-redir '=https' --progress-bar --remote-name "$from/$file"
+done
+# Is it complete?
+sha256sum --check SHA256SUMS
+tar -xzf "$name.tar.gz"
+# Somebody who builds it themselves may have a newer one already.
+old=$(cat "$parts/version" 2>/dev/null || echo 0)
+new=$(sed -n 's/^version = "\(.*\)"/\1/p;T;q' "$name/desktop/Cargo.toml")
+if [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$old" ]; then
+    echo "You already have the newest version, $old."
+    exit
+fi
+echo "Installing version $new. This needs your password."
+PREFIX=$prefix "./$name/install.sh"

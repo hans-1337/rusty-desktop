@@ -85,11 +85,15 @@ jobs:
           cp parts/window-manager/cosmic-comp $name/target/release/
           cp parts/desktop/* $name/desktop/target/release/
           chmod 755 $name/target/release/* $name/desktop/target/release/*
-          cp -r --parents data session desktop/icons install.sh LICENSE README.md $name/
+          cp -r --parents data session desktop/icons desktop/Cargo.toml install.sh LICENSE README.md $name/
           # Tells install.sh that there is nothing to build.
           echo "$GITHUB_REF_NAME $GITHUB_SHA" > $name/ready-made
           DESTDIR=$PWD/try $name/install.sh
           test -x try/usr/local/lib/rusty-desktop/cosmic-comp
+          test -x try/usr/local/lib/rusty-desktop/rusty-update
+          # Otherwise, the desktop would offer this release again and again.
+          version=$(cat try/usr/local/lib/rusty-desktop/version)
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$version" ]
           tar -czf $name.tar.gz $name
           sha256sum $name.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v5

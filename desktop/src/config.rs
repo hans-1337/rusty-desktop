@@ -41,6 +41,7 @@ pub struct Config {
     pub shortcuts: Vec<Shortcut>,
     pub idle: Idle,
     pub modules: Modules,
+    pub updates: Updates,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -343,6 +344,21 @@ impl Default for Idle {
                 lock: 5,
                 sleep: 15,
             },
+        }
+    }
+}
+
+/// Newer versions of the desktop, see `updates.rs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    pub look_at_startup: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates {
+            look_at_startup: true,
         }
     }
 }

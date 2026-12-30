@@ -138,6 +138,10 @@ sha256sum -c SHA256SUMS && tar -xzf rusty-desktop-x86_64.tar.gz
 ./rusty-desktop-x86_64/install.sh
 ```
 
+Later, a notification tells you after logging in when there is a new version, and **Update** installs it.
+You can also run `rusty-desktop --update`. To find out, the desktop asks GitHub for the newest version at
+every startup and sends nothing about you. Settings → System → About turns that off.
+
 On other systems, or to change something, build it yourself. That takes a while the first time and
 also needs [Rust](https://rustup.rs), a C compiler and git:
 

@@ -16,6 +16,7 @@
 //! - `osd.rs`: shows the volume and such while it changes
 //! - `screenshot.rs`: pictures of the screen
 //! - `notices.rs`: notifications from apps
+//! - `updates.rs`: tells when there is a newer version of the desktop
 //! - `programs.rs`: runs other programs that replace a part of the desktop
 //! - `wallpaper.rs`: the picture behind all windows
 //! - `moving.rs`: the same for wallpapers that move
@@ -46,6 +47,7 @@ mod screens;
 mod screenshot;
 mod start;
 mod trust;
+mod updates;
 mod wallpaper;
 mod widgets;
 
@@ -81,6 +83,7 @@ use desktop::{
     theme::Theme,
     touch::Touch,
     ui::{Input, Memory, Painter, Ui},
+    updates::Version,
     wayland::{show, watch_config},
 };
 use rustix::io::Errno;
@@ -189,6 +192,7 @@ fn main() -> Result<()> {
         shots: Screenshots::default(),
         overview: Overview::default(),
         low_batteries: Vec::new(),
+        update: None,
         clipboard: Clipboard::new(&globals, &qh),
         copied: Copied::new(&globals, &qh, arrived),
         evening: None,
@@ -306,6 +310,9 @@ fn main() -> Result<()> {
         eprintln!("Changes of the settings need a restart: {err}");
     }
     taskbar.watch_desktop();
+    if taskbar.config.updates.look_at_startup {
+        updates::look(&handle)?;
+    }
     if let Err(err) = commands::listen(&handle) {
         eprintln!("Keyboard shortcuts for the taskbar won't work: {err}");
     }
@@ -337,6 +344,8 @@ pub struct Taskbar {
     overview: Overview,
     /// Those that the user was warned about.
     low_batteries: Vec<usize>,
+    /// A newer version of the desktop, if there is one.
+    update: Option<Version>,
     clipboard: Clipboard,
     copied: Copied,
     /// Whether it was evening the last time we looked, see `check_evening`.

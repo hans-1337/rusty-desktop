@@ -38,6 +38,7 @@ mod start;
 mod taskbar;
 mod tasks;
 mod two_batteries;
+mod updates;
 mod users;
 mod wallpaper;
 mod widgets;
@@ -196,6 +197,7 @@ fn main() -> Result<()> {
         devices: Vec::new(),
         users: Users::default(),
         about: None,
+        update: updates::Search::default(),
         selected_item: None,
         selected_part: None,
         batteries: TwoBatteries::load(),
@@ -339,6 +341,7 @@ pub struct Settings {
     devices: Vec<Device>,
     users: Users,
     about: Option<About>,
+    update: updates::Search,
     /// The item of the taskbar that was clicked on the page "Taskbar".
     selected_item: Option<Spot>,
     /// The same in the editor of the Start menu.
@@ -398,6 +401,7 @@ pub enum Loaded {
     Apps(Vec<App>),
     Preview(Preview),
     About(About),
+    Update(updates::Search),
     Lock(LockPicture),
     Defaults(Vec<(Purpose, String)>),
     Startup(Vec<startup::Entry>),
@@ -493,6 +497,7 @@ impl Settings {
             Loaded::Apps(apps) => self.apps = apps,
             Loaded::Preview(preview) => self.previews.push(preview),
             Loaded::About(about) => self.about = Some(about),
+            Loaded::Update(update) => self.update = update,
             Loaded::Lock(picture) => self.lock_pictures.loaded(picture),
             Loaded::Defaults(defaults) => self.lists.defaults = defaults,
             Loaded::Startup(startup) => self.lists.startup = startup,

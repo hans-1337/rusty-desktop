@@ -17,6 +17,7 @@ use crate::{
     Settings,
     apps::APPS,
     rows::{Rows, plain},
+    updates,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -376,6 +377,11 @@ impl Page {
                 ("Graphics card", "Grafická karta"),
                 ("Kernel version", "Verze jádra"),
                 ("IP address", "IP adresa"),
+                ("Updates of the desktop", "Aktualizace prostředí"),
+                (
+                    "Look for updates at startup",
+                    "Hledat aktualizace po spuštění",
+                ),
             ],
         }
     }
@@ -864,6 +870,13 @@ impl Settings {
         ui.text(line(2.0, 26.0), Align::Left, ui.bold(18.0), &about.computer);
         ui.text(line(28.0, 20.0), Align::Left, ui.dim(TEXT), &about.system);
         rows.y += 84.0;
+        updates::rows(
+            ui,
+            rows,
+            &mut self.config.updates,
+            &mut self.update,
+            &self.sender,
+        );
         for group in &about.groups {
             rows.title(ui, group.title);
             for line in &group.lines {

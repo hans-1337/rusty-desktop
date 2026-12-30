@@ -69,6 +69,7 @@ put 755 target/release/cosmic-comp "$parts/cosmic-comp"
 put 755 desktop/target/release/taskbar "$parts/taskbar"
 put 755 desktop/target/release/desktop-settings "$parts/desktop-settings"
 put 755 desktop/target/release/rusty-battery "$parts/rusty-battery"
+put 755 session/rusty-update "$parts/rusty-update"
 put 644 data/keybindings.ron "$data/com.system76.CosmicSettings.Shortcuts/v1/defaults"
 put 644 data/system_actions.ron "$data/com.system76.CosmicSettings.Shortcuts/v1/system_actions"
 put 644 data/tiling-exceptions.ron \
@@ -84,6 +85,9 @@ entry=$(mktemp)
 trap 'rm -f "$entry"' EXIT
 sed "s|@PREFIX@|$prefix|" session/rusty-desktop.desktop >"$entry"
 put 644 "$entry" "${files[4]}"
+# So that an update never brings back an older one.
+sed -n 's/^version = "\(.*\)"/\1/p;T;q' desktop/Cargo.toml >"$entry"
+put 644 "$entry" "$parts/version"
 for index in 0 1; do
     sed "s|@PREFIX@|$prefix|" "session/${services[index]}" >"$entry"
     put 644 "$entry" "${files[5 + index]}"

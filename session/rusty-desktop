@@ -1,8 +1,12 @@
 #!/bin/bash
 # Starts the desktop. The login screen runs this, but it also works from a text
 # console. Inside another desktop, it opens in a window.
+#
+#   rusty-desktop --update   installs the newest version
 home=$(dirname "$(dirname "$(readlink -f "$0")")")
 parts=$home/lib/rusty-desktop
+
+[ "$1" = --update ] && exec "$parts/rusty-update"
 
 # The window manager runs this script a second time when it is ready.
 if [ "$1" = --taskbar ]; then
