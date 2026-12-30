@@ -2,7 +2,7 @@
 name: Arch installation
 on:
   push:
-    branches: [main, arch-install]
+    branches: [main]
     paths: [arch.sh, tests/arch-install.py, .github/workflows/arch.yml]
   workflow_dispatch:
 

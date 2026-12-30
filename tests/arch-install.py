@@ -258,8 +258,9 @@ def look_inside(pc):
         ("log is private", "stat -c '%U %a' /var/log/arch-install.log", "root 600"),
         ("no passwords in the log", f"sudo grep -c {PASSWORD} /var/log/arch-install.log", "0"),
         ("libraries", "ldd /usr/local/bin/* /usr/local/lib/rusty-*/* 2>/dev/null | grep -c 'not found'", "0"),
-        ("only Arch replaces Arch", "LC_ALL=C pacman -Qi | awk '/^Name/ {n = $3} /^Packager.*[Cc]achy/ {print n}' | xargs",
-         "cachyos-eac-signing-key cachyos-keyring linux-cachyos-eac"),
+        ("the rest is from Arch", "LC_ALL=C pacman -Qi | awk '/^Name/ {n = $3} /^Packager/ && !/@archlinux.org/ {print n}' "
+         "| grep -v debug | xargs",
+         "cachyos-eac-signing-key cachyos-keyring claude-desktop grayjay-bin linux-cachyos-eac yay-bin"),
         ("nothing left over", "ls /var/tmp /var/cache | grep -cE 'aur|eac'", "0"),
         # There is no such card in here, but at least the packages have to fit together.
         ("driver for NVIDIA", "pacman -Sp nvidia-open nvidia-utils linux-cachyos-eac-nvidia-open >/dev/null; echo $?", "0"),
