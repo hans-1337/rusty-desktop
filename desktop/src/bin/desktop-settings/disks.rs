@@ -23,7 +23,9 @@ const LARGEST: usize = 8;
 pub struct Disks {
     list: Option<Vec<Disk>>,
     /// `None` until everything is counted.
-    pub largest: Option<Vec<(PathBuf, u64)>>,
+    largest: Option<Vec<(PathBuf, u64)>>,
+    /// This takes long, so there is only one at a time.
+    counting: bool,
     /// The drive that will be erased, once the user says so again.
     pub erasing: Option<Disk>,
     format: usize,
@@ -31,6 +33,11 @@ pub struct Disks {
 }
 
 impl Disks {
+    pub fn counted(&mut self, largest: Vec<(PathBuf, u64)>) {
+        self.largest = Some(largest);
+        self.counting = false;
+    }
+
     pub fn loaded(&mut self, disks: Vec<Disk>) {
         self.list = Some(disks);
         self.formats = Format::possible();
@@ -49,7 +56,10 @@ impl Settings {
         thread::spawn(move || sender.send(Loaded::Disks(disks::read())));
     }
 
-    pub fn read_largest(&self) {
+    pub fn read_largest(&mut self) {
+        if std::mem::replace(&mut self.disks.counting, true) {
+            return;
+        }
         let sender = self.sender.clone();
         let home = std::env::home_dir().unwrap_or_default();
         thread::spawn(move || sender.send(Loaded::Largest(disks::largest(&home, LARGEST))));
@@ -67,6 +77,7 @@ impl Settings {
                 ("", false) => t("Disk", "Disk"),
                 (model, _) => model,
             };
+            rows.thing = format!("{} {}", disk.path, disk.serial);
             rows.title(ui, &format!("{name}, {}", size(disk.size as f32)));
             for part in &disk.parts {
                 if one_part(ui, rows, part, disk.removable) {
@@ -90,11 +101,12 @@ impl Settings {
                 .disks
                 .erasing
                 .as_ref()
-                .is_some_and(|it| it.path == disk.path)
+                .is_some_and(|it| it.is_same(disk))
             {
                 self.erase(ui, rows, disk);
             }
         }
+        rows.thing.clear();
         let text = t("Plugged something in?", "Něco jste připojili?");
         rows.close(ui);
         if rows.button(ui, text, "", t("Look again", "Hledat znovu")) {

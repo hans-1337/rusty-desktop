@@ -180,6 +180,13 @@ impl Taskbar {
     }
 
     /// All screens are copied, so the user can choose.
+    fn open_if_complete(&mut self) {
+        let copies = &self.shots.copies;
+        if !copies.is_empty() && copies.iter().all(|copy| copy.picture.is_some()) {
+            self.open_screenshots();
+        }
+    }
+
     fn open_screenshots(&mut self) {
         self.close_popup();
         for copy in std::mem::take(&mut self.shots.copies) {
@@ -622,7 +629,7 @@ pub fn shrink(picture: &Pixmap, most: (u32, u32)) -> Option<Pixmap> {
     let zoom = (most.0 as f32 / width).min(most.1 as f32 / height).min(1.0);
     // Half the size again and again, or thin lines would get lost.
     let mut small = picture.clone();
-    while small.width() as f32 * 0.5 > width * zoom {
+    while small.width() > 1 && small.width() as f32 * 0.5 > width * zoom {
         small = halve(&small)?;
     }
     let size = |length: f32| ((length * zoom).round() as u32).max(1);
@@ -693,9 +700,7 @@ impl ScreencopyHandler for Taskbar {
         if copying.picture.is_none() {
             return self.screenshot_failed("no picture");
         }
-        if self.shots.copies.iter().all(|copy| copy.picture.is_some()) {
-            self.open_screenshots();
-        }
+        self.open_if_complete();
     }
 
     fn failed(
@@ -705,18 +710,20 @@ impl ScreencopyHandler for Taskbar {
         frame: &CaptureFrame,
         reason: WEnum<FailureReason>,
     ) {
-        if let Some(session) = frame.session::<ScreencopyFrameData>()
-            && self.thumbnail_failed(&session)
-        {
+        // Nobody waits for it any more, for example a closed overview.
+        let Some(session) = frame.session::<ScreencopyFrameData>() else {
             return;
+        };
+        if !self.thumbnail_failed(&session) {
+            self.screenshot_failed(&format!("{reason:?}"));
         }
-        self.screenshot_failed(&format!("{reason:?}"));
     }
 
     /// The screen was unplugged.
     fn stopped(&mut self, _: &Connection, _: &QueueHandle<Self>, session: &CaptureSession) {
         if !self.thumbnail_failed(session) {
             (self.shots.copies).retain(|copying| copying.copy.session != *session);
+            self.open_if_complete();
         }
     }
 }
@@ -737,6 +744,13 @@ cosmic_client_toolkit::delegate_workspace!(Taskbar);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_pictures_get_small() {
+        let thin = Pixmap::new(3, 9000).unwrap();
+        let small = shrink(&thin, (300, 200)).unwrap();
+        assert_eq!((small.width(), small.height()), (1, 200));
+    }
 
     /// Two rows of three pixels: 1 2 3, 4 5 6. Red is the number.
     fn sample() -> Pixmap {

@@ -18,12 +18,12 @@ use desktop::{
 
 use crate::{Taskbar, popups::Popup};
 
-/// Longer commands end with "…".
-const LINES: usize = 4;
+/// A longer command can't be started here: it could hide what it does.
+const LINES: usize = 14;
 
 /// The file and what it runs: if either changes, the user is asked again.
 fn mark(path: &Path, app: &App) -> String {
-    format!("{} = {}", path.display(), app.command.join(" "))
+    format!("{} = {:?}", path.display(), app.command)
 }
 
 impl Taskbar {
@@ -33,7 +33,13 @@ impl Taskbar {
             && !apps::is_installed(&entry.path)
             && !(self.config.desktop_icons.trusted).contains(&mark(&entry.path, app))
         {
-            return self.open_on_icons(Popup::Trust(entry.path.clone()), 230.0, area);
+            let question = Popup::Trust(entry.path.clone());
+            if self.icons.window.is_some() {
+                return self.open_on_icons(question, 230.0, area);
+            }
+            // There are no icons on the desktop, it came from the Start menu.
+            let bar = self.last_bar.min(self.bars.len().saturating_sub(1));
+            return self.toggle(question, bar, area);
         }
         entry.open(&self.config.modules);
     }
@@ -57,7 +63,12 @@ impl Taskbar {
         );
         y += ui.paragraph(area.x, y, area.w, ui.dim(SMALL), text) + 4.0;
         let style = ui.style(SMALL);
-        for line in ui.lines(&app.command.join(" "), style, area.w, LINES) {
+        // Empty lines can't push the rest away.
+        let words = app.command.join(" ");
+        let command: Vec<&str> = words.split_whitespace().collect();
+        let lines = ui.lines(&command.join(" "), style, area.w, LINES + 1);
+        let too_long = lines.len() > LINES;
+        for line in lines.into_iter().take(LINES) {
             ui.text(
                 Rect::new(area.x, y, area.w, 18.0),
                 Align::Left,
@@ -66,6 +77,13 @@ impl Taskbar {
             );
             y += 18.0;
         }
+        if too_long {
+            let text = t(
+                "It is longer than this, so it can't be started from here.",
+                "Je to ještě delší, takže se to odsud spustit nedá.",
+            );
+            y += 6.0 + ui.paragraph(area.x, y + 6.0, area.w, ui.dim(SMALL), text);
+        }
         y += 12.0;
         let half = (area.w - 8.0) / 2.0;
         let button = |index: f32| Rect::new(area.x + index * (half + 8.0), y, half, 32.0);
@@ -73,7 +91,8 @@ impl Taskbar {
         let cancel = t("Cancel", "Zrušit");
         if ui.button("keep", button(1.0), cancel, Kind::Accent) {
             self.close_popup();
-        } else if ui.button("start", button(0.0), t("Start", "Spustit"), Kind::Normal) {
+        } else if !too_long && ui.button("start", button(0.0), t("Start", "Spustit"), Kind::Normal)
+        {
             self.close_popup();
             let mark = mark(path, app);
             self.change_config(|config| config.desktop_icons.trusted.push(mark));
@@ -97,6 +116,9 @@ mod tests {
         let path = Path::new("/home/a/Desktop/Game.desktop");
         assert_eq!(mark(path, &app("game")), mark(path, &app("game")));
         assert_ne!(mark(path, &app("game")), mark(path, &app("game; evil")));
+        let mut split = app("game");
+        split.command = vec!["sh -c".into(), "game".into()];
+        assert_ne!(mark(path, &app("game")), mark(path, &split));
         assert_ne!(
             mark(path, &app("game")),
             mark(Path::new("/b"), &app("game"))

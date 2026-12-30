@@ -14,6 +14,7 @@ use tiny_skia::{ColorU8, FilterQuality, Pixmap, PixmapPaint, Transform};
 use crate::{
     apps::App,
     canvas::{Canvas, Fonts, Rect, Style},
+    files::read_small,
     icon_theme,
     theme::Color,
 };
@@ -391,7 +392,7 @@ fn svg(data: &[u8], size: u32) -> Option<Pixmap> {
 }
 
 pub fn load(file: &Path, size: u32) -> Option<Pixmap> {
-    let data = fs::read(file).ok()?;
+    let data = read_small(file).ok()?;
     match data.starts_with(b"\x89PNG") {
         true => resize(Pixmap::decode_png(&data).ok()?, size),
         false => svg(&data, size),

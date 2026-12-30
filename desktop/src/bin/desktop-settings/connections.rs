@@ -130,10 +130,12 @@ impl Settings {
             let kind = if vpn.on { Kind::Normal } else { Kind::Accent };
             let buttons = [(t("Remove", "Odebrat"), Kind::Flat), (label, kind)];
             let name = format!("{} ({})", vpn.name, vpn.kind);
+            rows.thing.clone_from(&vpn.id);
             if let Some(button) = rows.buttons(ui, &name, &buttons) {
                 wanted = Some((vpn.clone(), button));
             }
         }
+        rows.thing.clear();
         if self
             .lists
             .vpns

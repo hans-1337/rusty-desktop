@@ -22,6 +22,8 @@ pub struct Hotspot {
     pub ready: bool,
     pub name: String,
     pub password: String,
+    /// There was one before, with this name and password.
+    pub saved: bool,
 }
 
 pub fn read() -> Hotspot {
@@ -34,6 +36,7 @@ pub fn read() -> Hotspot {
     let hotspot = parse(&saved.unwrap_or_default());
     Hotspot {
         ready: ["dnsmasq", "/usr/sbin/dnsmasq"].into_iter().any(installed),
+        saved: !hotspot.name.is_empty() && !hotspot.password.is_empty(),
         name: match hotspot.name.is_empty() {
             true => computer_name(),
             false => hotspot.name,

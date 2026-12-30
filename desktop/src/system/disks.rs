@@ -25,6 +25,8 @@ pub struct Disk {
     pub path: String,
     pub model: String,
     pub size: u64,
+    /// Tells two drives of the same kind apart, if they have a number.
+    pub serial: String,
     /// It can be unplugged, and nothing of the system is on it.
     pub removable: bool,
     pub parts: Vec<Part>,
@@ -34,6 +36,8 @@ pub struct Disk {
 pub struct Part {
     pub path: String,
     pub label: String,
+    /// A new one each time it is erased.
+    pub id: String,
     pub size: u64,
     /// Like "ext4", or empty.
     pub format: String,
@@ -61,8 +65,10 @@ struct Device {
     mountpoints: Vec<Option<String>>,
     #[serde(default)]
     rm: bool,
-    #[serde(default)]
-    hotplug: bool,
+    /// How it is connected, like "usb".
+    tran: Option<String>,
+    serial: Option<String>,
+    uuid: Option<String>,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -70,7 +76,7 @@ struct Device {
 }
 
 pub fn read() -> Vec<Disk> {
-    let columns = "PATH,LABEL,MODEL,SIZE,FSTYPE,FSUSED,FSSIZE,MOUNTPOINTS,RM,HOTPLUG,TYPE";
+    let columns = "PATH,LABEL,MODEL,SIZE,FSTYPE,FSUSED,FSSIZE,MOUNTPOINTS,RM,TRAN,SERIAL,UUID,TYPE";
     let list = output("lsblk", &["--json", "--bytes", "--tree", "-o", columns]);
     match parse(&list.unwrap_or_default()) {
         Ok(disks) => disks,
@@ -92,15 +98,28 @@ fn parse(list: &str) -> serde_json::Result<Vec<Disk>> {
             path: disk.path.clone(),
             model: disk.model.clone().unwrap_or_default().trim().into(),
             size: disk.size.unwrap_or(0),
-            removable: (disk.rm || disk.hotplug) && !is_needed(&disk),
+            serial: disk.serial.clone().unwrap_or_default(),
+            removable: can_be_unplugged(&disk) && !is_needed(&disk),
             parts: parts(&disk),
         })
         .collect())
 }
 
+/// Disks inside of the computer can be plugged in while it runs too, but they
+/// don't count.
+fn can_be_unplugged(disk: &Device) -> bool {
+    // Some are soldered in, and look the same otherwise.
+    let is_card = || {
+        let name = disk.path.trim_start_matches("/dev/");
+        let kind = fs::read_to_string(format!("/sys/block/{name}/device/type"));
+        kind.is_ok_and(|kind| kind.trim() == "SD")
+    };
+    disk.rm || disk.tran.as_deref() == Some("usb") || is_card()
+}
+
 /// The system uses something on it.
 fn is_needed(device: &Device) -> bool {
-    let own_places = ["/run/media/", "/media/", "/mnt/"];
+    let own_places = ["/run/media/", "/media/"];
     let needed = |folder: &String| !own_places.iter().any(|place| folder.starts_with(place));
     device.mountpoints.iter().flatten().any(needed) || device.children.iter().any(is_needed)
 }
@@ -113,6 +132,7 @@ fn parts(device: &Device) -> Vec<Part> {
         found.push(Part {
             path: device.path.clone(),
             label: device.label.clone().unwrap_or_default(),
+            id: device.uuid.clone().unwrap_or_default(),
             size: device.size.unwrap_or(0),
             format: device.fstype.clone().unwrap_or_default(),
             used: device.fsused.zip(device.fssize),
@@ -121,6 +141,25 @@ fn parts(device: &Device) -> Vec<Part> {
     }
     found.extend(device.children.iter().flat_map(parts));
     found
+}
+
+impl Disk {
+    /// Another drive can be at the same place a moment later, even one of the
+    /// same kind. What is on it, and its number, tell them apart.
+    pub fn is_same(&self, other: &Disk) -> bool {
+        let what = |disk: &Disk| {
+            let parts = disk.parts.iter();
+            let parts: Vec<_> = parts.map(|part| (part.id.clone(), part.size)).collect();
+            (
+                disk.path.clone(),
+                disk.model.clone(),
+                disk.size,
+                disk.serial.clone(),
+                parts,
+            )
+        };
+        what(self) == what(other)
+    }
 }
 
 impl Part {
@@ -250,8 +289,8 @@ pub fn clean_label(label: &str, format: Format) -> String {
 /// Erases everything on the disk and makes one new, empty part.
 pub fn format(disk: &Disk, format: Format, label: &str) -> Result<(), String> {
     // It may have been unplugged since then, and another one be there now.
-    let now = read().into_iter().find(|other| other.path == disk.path);
-    let same = now.filter(|now| now.removable && now.model == disk.model && now.size == disk.size);
+    let mut now = read().into_iter();
+    let same = now.find(|now| now.removable && now.is_same(disk));
     let Some(disk) = same else {
         let text = t(
             "This drive isn't there any more, so nothing was erased.",
@@ -340,21 +379,21 @@ mod tests {
 
     const DISKS: &str = r#"{"blockdevices": [
         {"path":"/dev/sda","label":null,"model":"SD/MMC","size":0,"fstype":null,"fsused":null,
-         "fssize":null,"mountpoints":[],"rm":true,"hotplug":true,"type":"disk"},
+         "fssize":null,"mountpoints":[],"rm":true,"type":"disk"},
         {"path":"/dev/sdb","label":null,"model":"Stick ","size":8000,"fstype":null,"fsused":null,
-         "fssize":null,"mountpoints":[null],"rm":true,"hotplug":true,"type":"disk","children":[
+         "fssize":null,"mountpoints":[null],"rm":true,"type":"disk","children":[
             {"path":"/dev/sdb1","label":"PHOTOS","model":null,"size":7900,"fstype":"vfat",
              "fsused":100,"fssize":7800,"mountpoints":["/run/media/jan/PHOTOS"],"rm":true,
-             "hotplug":true,"type":"part"}]},
+             "type":"part"}]},
         {"path":"/dev/sdc","label":null,"model":"Live","size":9000,"fstype":null,"fsused":null,
-         "fssize":null,"mountpoints":[],"rm":true,"hotplug":true,"type":"disk","children":[
+         "fssize":null,"mountpoints":[],"rm":true,"type":"disk","children":[
             {"path":"/dev/sdc1","label":null,"model":null,"size":8900,"fstype":"crypto_LUKS",
-             "fsused":null,"fssize":null,"mountpoints":[],"rm":true,"hotplug":true,"type":"part",
+             "fsused":null,"fssize":null,"mountpoints":[],"rm":true,"type":"part",
              "children":[{"path":"/dev/mapper/root","label":null,"model":null,"size":8800,
              "fstype":"ext4","fsused":1,"fssize":2,"mountpoints":["/"],"rm":false,
-             "hotplug":false,"type":"crypt"}]}]},
+             "type":"crypt"}]}]},
         {"path":"/dev/loop0","label":null,"model":null,"size":5,"fstype":null,"fsused":null,
-         "fssize":null,"mountpoints":[],"rm":false,"hotplug":false,"type":"loop"}]}"#;
+         "fssize":null,"mountpoints":[],"rm":false,"type":"loop"}]}"#;
 
     #[test]
     fn only_drives_without_the_system_can_be_erased() {
@@ -367,6 +406,18 @@ mod tests {
         assert_eq!(disks[0].parts[0].name(), "PHOTOS");
         assert!(disks[0].parts[0].can_open() && !disks[1].parts[0].can_open());
         assert!(parse("").is_err());
+        // Another stick of the same kind isn't the same one.
+        let other = DISKS.replace(
+            "\"fstype\":\"vfat\"",
+            "\"uuid\":\"1-2\",\"fstype\":\"vfat\"",
+        );
+        let other = parse(&other).unwrap();
+        assert!(disks[0].is_same(&disks[0]) && !disks[0].is_same(&other[0]));
+        // A second disk inside of the computer.
+        let inside = r#"{"blockdevices": [{"path":"/dev/sdz","size":9,"rm":false,
+            "tran":"sata","type":"disk"}]}"#;
+        assert!(!parse(inside).unwrap()[0].removable);
+        assert!(parse(&inside.replace("sata", "usb")).unwrap()[0].removable);
     }
 
     #[test]

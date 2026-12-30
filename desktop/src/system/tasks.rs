@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     os::unix::fs::MetadataExt,
+    path::Path,
     time::Instant,
 };
 
@@ -93,12 +94,38 @@ fn processes() -> Vec<Process> {
                 // After an update, the file of a running program is gone.
                 Some(name.trim_end_matches(" (deleted)").to_string())
             }) {
-                process.name = program;
+                process.name = script(&program, &path).unwrap_or(program);
             }
             (process.id, process.own) = (id, own);
             Some(process)
         })
         .collect()
+}
+
+/// Many programs are a script for one of these. Each has its own name, or ending
+/// one would end all of them, and the desktop with them.
+fn script(program: &str, process: &Path) -> Option<String> {
+    let known = ["bash", "sh", "dash", "zsh", "fish", "perl", "ruby", "node"];
+    if !known.contains(&program) && !program.starts_with("python") {
+        return None;
+    }
+    let command = fs::read(process.join("cmdline")).ok()?;
+    script_name(&String::from_utf8_lossy(&command))
+}
+
+fn script_name(command: &str) -> Option<String> {
+    let mut arguments = command.split('\0').skip(1);
+    let script = arguments.find(|argument| !argument.starts_with('-'))?;
+    // Something else, like the text after "-c", isn't a file.
+    let is_file = script.starts_with('/') && !script.contains(char::is_whitespace);
+    is_file.then(|| {
+        Some(
+            Path::new(script)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    })?
 }
 
 /// `None` for threads of the kernel, which have no memory.
@@ -187,6 +214,20 @@ pub fn app_of<'a>(name: &str, apps: &'a [App]) -> Option<&'a App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_scripts() {
+        let name = |command: &str| script_name(command);
+        assert_eq!(
+            name("bash\0/usr/bin/rusty-desktop\0").as_deref(),
+            Some("rusty-desktop")
+        );
+        assert!(is_desktop(
+            &name("bash\0-e\0/usr/local/bin/rusty-desktop\0x").unwrap()
+        ));
+        assert_eq!(name("bash\0"), None);
+        assert_eq!(name("bash\0-c\0/bin/a; b\0"), None);
+    }
 
     #[test]
     fn names_with_brackets() {

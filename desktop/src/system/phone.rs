@@ -9,17 +9,18 @@
 //! folder for everything, and nothing outside of it can be read or written.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::hotspot::random;
@@ -37,7 +38,7 @@ pub struct Server {
     pub address: String,
     pub folder: PathBuf,
     place: SocketAddr,
-    stopped: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 /// A file came from the phone.
@@ -47,8 +48,31 @@ struct Shared {
     secret: String,
     folder: PathBuf,
     arrived: Arrived,
-    connections: AtomicUsize,
-    stopped: Arc<AtomicBool>,
+    /// Phones that are connected now.
+    streams: Mutex<HashMap<u64, TcpStream>>,
+    /// What will still arrive, in bytes.
+    expected: AtomicU64,
+    stopped: AtomicBool,
+}
+
+/// Every read has to be done until then. Otherwise, somebody could keep all
+/// places busy with one letter now and then.
+struct InTime {
+    stream: TcpStream,
+    until: Option<Instant>,
+}
+
+impl Read for InTime {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buffer)
+    }
 }
 
 pub fn folder() -> PathBuf {
@@ -76,22 +100,24 @@ impl Server {
 
     fn start_at(address: IpAddr, folder: PathBuf, arrived: Arrived) -> io::Result<Server> {
         fs::create_dir_all(&folder)?;
+        clean_up(&folder);
         let secret: String = random::<16>()?
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let listener = TcpListener::bind((address, 0))?;
         let place = listener.local_addr()?;
-        let stopped = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             secret: secret.clone(),
             folder: folder.clone(),
             arrived,
-            connections: AtomicUsize::new(0),
-            stopped: stopped.clone(),
+            streams: Mutex::default(),
+            expected: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         });
+        let own = shared.clone();
         thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (number, stream) in (0..).zip(listener.incoming()) {
                 if shared.stopped.load(Ordering::SeqCst) {
                     return;
                 }
@@ -100,15 +126,14 @@ impl Server {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                if shared.connections.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
-                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+                if !shared.remember(number, &stream) {
                     continue;
                 }
                 let shared = shared.clone();
                 thread::spawn(move || {
                     // The phone went away, that is normal.
                     let _ = shared.answer(stream);
-                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+                    shared.streams().remove(&number);
                 });
             }
         });
@@ -116,14 +141,18 @@ impl Server {
             address: format!("http://{place}/{secret}/"),
             folder,
             place,
-            stopped,
+            shared: own,
         })
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        // Also what is on its way right now.
+        for stream in self.shared.streams().values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         // It waits for the next connection, so here is one.
         let _ = TcpStream::connect_timeout(&self.place, Duration::from_millis(500));
     }
@@ -175,14 +204,53 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && different == 0
 }
 
+/// Files that didn't arrive, because the computer was turned off for example.
+fn clean_up(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".part"));
+        let is_ours = number.is_some_and(|number| {
+            number.len() == 16 && number.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if is_ours && let Err(err) = fs::remove_file(entry.path()) {
+            eprintln!("Couldn't clean up {name}: {err}");
+        }
+    }
+}
+
 impl Shared {
+    fn streams(&self) -> MutexGuard<'_, HashMap<u64, TcpStream>> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `false` if there are too many, or if the page was closed.
+    fn remember(&self, number: u64, stream: &TcpStream) -> bool {
+        let mut streams = self.streams();
+        if streams.len() >= MOST_CONNECTIONS || self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(stream) = stream.try_clone() else {
+            return false;
+        };
+        streams.insert(number, stream);
+        true
+    }
+
     fn answer(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
-        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut reader = BufReader::new(InTime {
+            stream: stream.try_clone()?,
+            until: Some(Instant::now() + PATIENCE),
+        });
         let Some(request) = read_request(&mut reader)? else {
             return reply(&mut stream, "400 Bad Request", "text/plain", "", b"");
         };
+        // A large file may take longer, as long as something arrives.
+        reader.get_mut().until = None;
+        stream.set_read_timeout(Some(PATIENCE))?;
         let path = request.path.trim_start_matches('/');
         let (secret, rest) = path.split_once('/').unwrap_or((path, ""));
         if !same(secret, &self.secret) {
@@ -265,14 +333,27 @@ impl Shared {
         let length = length.ok_or(io::ErrorKind::InvalidInput)?;
         let name = safe_name(name).ok_or(io::ErrorKind::InvalidInput)?;
         let disk = rustix::fs::statvfs(&self.folder)?;
-        if length.saturating_add(SPARE) > disk.f_bavail * disk.f_frsize {
+        let free = disk.f_bavail * disk.f_frsize;
+        // Several files can arrive at the same time.
+        let fits = |others: u64| {
+            let all = others.checked_add(length)?;
+            (all.saturating_add(SPARE) <= free).then_some(all)
+        };
+        let order = Ordering::SeqCst;
+        if self.expected.fetch_update(order, order, fits).is_err() {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        let result = self.store(reader, &name, length);
+        self.expected.fetch_sub(length, order);
+        result
+    }
+
+    fn store(&self, reader: &mut impl Read, name: &str, length: u64) -> io::Result<String> {
         // Hidden until all of it is there.
         let number = random::<8>()?.map(|byte| format!("{byte:02x}")).concat();
         let waiting = self.folder.join(format!(".{number}.part"));
         let result = write_all_of(reader, &waiting, length, &self.stopped)
-            .and_then(|()| place(&waiting, &self.folder, &name));
+            .and_then(|()| place(&waiting, &self.folder, name));
         if result.is_err() {
             let _ = fs::remove_file(&waiting);
         }
@@ -481,6 +562,8 @@ mod tests {
         let share = folder.join("share");
         fs::write(folder.join("secret.txt"), "private").unwrap();
         fs::write(share.join("a <b>.txt"), "hello").unwrap();
+        // Of an earlier time.
+        fs::write(share.join(".0123456789abcdef.part"), "half").unwrap();
         std::os::unix::fs::symlink("../secret.txt", share.join("link.txt")).unwrap();
         let (sender, arrived) = mpsc::channel();
         let arrived_too = Box::new(move |name| sender.send(name).unwrap());
@@ -537,9 +620,17 @@ mod tests {
         );
         assert!(!ask(&server, &long, b"").contains("photo"));
 
+        // One that connected before the page was closed gets nothing any more.
         let place = server.place;
+        let mut late = TcpStream::connect(place).unwrap();
+        write!(late, "GET /{secret}/ HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(100));
         drop(server);
         thread::sleep(Duration::from_millis(100));
+        let _ = late.write_all(b"\r\n");
+        let mut answer = Vec::new();
+        let _ = late.read_to_end(&mut answer);
+        assert!(answer.is_empty());
         assert!(TcpStream::connect(place).is_err());
         // Nothing half finished is left.
         assert_eq!(fs::read_dir(&share).unwrap().count(), 4);

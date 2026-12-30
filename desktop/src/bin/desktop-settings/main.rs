@@ -495,12 +495,18 @@ impl Settings {
             Loaded::Defaults(defaults) => self.lists.defaults = defaults,
             Loaded::Startup(startup) => self.lists.startup = startup,
             Loaded::Vpns(vpns) => self.lists.vpns = vpns,
-            Loaded::Hotspot(hotspot) => self.hotspot = Some(hotspot),
+            Loaded::Hotspot(mut hotspot) => {
+                // It didn't start: what the user typed stays.
+                if let Some(typed) = self.hotspot.take().filter(|_| !hotspot.saved) {
+                    (hotspot.name, hotspot.password) = (typed.name, typed.password);
+                }
+                self.hotspot = Some(hotspot);
+            }
             Loaded::Printers(printers) => self.lists.printers = Some(printers),
             Loaded::Packs(packs, fonts, downloads) => self.packs.loaded(packs, fonts, downloads),
             Loaded::Installed(result) => self.pack_installed(result),
             Loaded::Disks(disks) => self.disks.loaded(disks),
-            Loaded::Largest(largest) => self.disks.largest = Some(largest),
+            Loaded::Largest(largest) => self.disks.counted(largest),
             Loaded::Arrived(name) => self.phone.arrived.push(name),
         }
     }

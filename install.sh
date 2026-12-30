@@ -88,7 +88,11 @@ is_safe() {
 # where the hardware lets us choose the battery, ThinkPads do.
 shopt -s nullglob
 batteries=(/sys/class/power_supply/BAT*/charge_behaviour)
-if [ -z "$DESTDIR" ] && [ ${#batteries[@]} -ge 2 ] && is_safe "$parts/rusty-battery" &&
+if [ -z "$DESTDIR" ] && ! is_safe "$parts/rusty-battery"; then
+    echo "The safe switch between two batteries stays off: others could change files in $parts."
+    # Also one from an earlier installation.
+    $sudo systemctl disable --now "${services[@]}" 2>/dev/null || true
+elif [ -z "$DESTDIR" ] && [ ${#batteries[@]} -ge 2 ] &&
     ! grep -L force-discharge "${batteries[@]}" | grep -q .; then
     echo "This computer has two batteries. Turning on the safe switch between them."
     $sudo systemctl daemon-reload

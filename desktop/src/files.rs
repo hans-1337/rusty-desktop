@@ -75,6 +75,25 @@ impl Entry {
     }
 }
 
+/// Like `fs::read`, but only for normal files of a sensible size. A pack from the
+/// internet can have a link to something like /dev/zero, which never ends.
+pub fn read_small(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    const MOST: u64 = 32 * 1024 * 1024;
+    // This follows links, so links to normal files are fine.
+    if !path.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(MOST + 1)
+        .read_to_end(&mut data)?;
+    match data.len() as u64 > MOST {
+        true => Err(Error::from(ErrorKind::FileTooLarge)),
+        false => Ok(data),
+    }
+}
+
 pub fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into()

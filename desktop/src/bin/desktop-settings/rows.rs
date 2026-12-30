@@ -5,6 +5,8 @@
 //! Rows that follow each other share one card. `title`, `text` and `close` end
 //! a card, the next row starts a new one.
 
+use std::collections::HashMap;
+
 use desktop::{
     apps::App,
     canvas::Rect,
@@ -28,6 +30,12 @@ pub struct Rows {
     /// Makes a difference between controls that are called the same.
     pub group: &'static str,
     pub group_number: usize,
+    /// What the buttons belong to, if several things have the same ones. Without
+    /// this, a click on one of them would count for the last.
+    pub thing: String,
+    /// How often each button was there. Even two things with the same name must
+    /// never share one.
+    seen: HashMap<u64, usize>,
 }
 
 pub const ROW: f32 = 52.0;
@@ -45,7 +53,17 @@ impl Rows {
             count: 0,
             group: "",
             group_number: 0,
+            thing: String::new(),
+            seen: HashMap::new(),
         }
+    }
+
+    /// The name of a button that belongs to only one thing.
+    fn own_name(&mut self, kind: &str, text: &str) -> (u64, usize) {
+        let name = desktop::ui::id((kind, text, self.group, &self.thing));
+        let count = self.seen.entry(name).or_insert(0);
+        *count += 1;
+        (name, *count)
     }
 
     /// Goes on with the card, or starts one. Returns where its content is.
@@ -351,7 +369,7 @@ impl Rows {
         shown: &str,
     ) -> bool {
         let whole = Rect::new(self.x, self.y, self.width, ROW);
-        let response = ui.touch(("used", icon, text, self.group), whole);
+        let response = ui.touch(self.own_name("used", text), whole);
         let place = self.divide(ui);
         ui.icon(icon, (place.x + 8.0, whole.middle().1), 16.0, ui.theme.text);
         let area = self.row_from(ui, 30.0, text, help, 270.0);
@@ -383,7 +401,7 @@ impl Rows {
     pub fn button(&mut self, ui: &mut Ui, text: &str, help: &str, label: &str) -> bool {
         let width = ui.text_width(label, ui.style(TEXT)) + 32.0;
         let area = self.row(ui, text, help, width);
-        ui.button(("button", text), area, label, Kind::Normal)
+        ui.button(self.own_name("button", text), area, label, Kind::Normal)
     }
 
     /// Buttons next to each other, on the right. Returns the one that was used.
@@ -395,9 +413,10 @@ impl Rows {
         let area = self.row(ui, text, "", all);
         let mut x = area.x;
         let mut used = None;
+        let name = self.own_name("buttons", text);
         for (index, ((label, kind), width)) in buttons.iter().zip(widths).enumerate() {
             let button = Rect::new(x, area.y, width, area.h);
-            if ui.button(("buttons", text, index), button, label, *kind) {
+            if ui.button((name, index), button, label, *kind) {
                 used = Some(index);
             }
             x += width + 8.0;
@@ -478,4 +497,26 @@ impl Rows {
 /// For searching: "New York" finds "America/New_York".
 pub fn plain(text: &str) -> String {
     text.trim().to_lowercase().replace('_', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Erase" was once meant for the last of two USB sticks, whichever one was
+    /// clicked, because the buttons of both had the same name.
+    #[test]
+    fn the_same_button_twice_is_two_buttons() {
+        let mut rows = Rows::new(Page::Disks, 0.0, 100.0, 0.0);
+        rows.thing = "/dev/sda".into();
+        let first = rows.own_name("buttons", "Before you unplug it");
+        rows.thing = "/dev/sdb".into();
+        let second = rows.own_name("buttons", "Before you unplug it");
+        let third = rows.own_name("buttons", "Before you unplug it");
+        assert!(first != second && second != third);
+        // The next time, each has its name again.
+        let mut rows = Rows::new(Page::Disks, 0.0, 100.0, 0.0);
+        rows.thing = "/dev/sda".into();
+        assert_eq!(first, rows.own_name("buttons", "Before you unplug it"));
+    }
 }

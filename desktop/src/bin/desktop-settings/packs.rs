@@ -77,8 +77,10 @@ impl Settings {
             return rows.text(ui, t("One moment…", "Okamžik…"));
         };
         let look = &mut self.config.look;
+        // One folder can have both, so neither may be in use.
+        let in_use = [look.icon_theme.clone(), look.pointer_theme.clone()];
         rows.title(ui, t("App icons", "Ikony aplikací"));
-        let mut removed = tiles(ui, rows, &list, Kind::Icons, &mut look.icon_theme);
+        let mut removed = tiles(ui, rows, &list, Kind::Icons, &mut look.icon_theme, &in_use);
         rows.title(ui, t("Mouse pointer", "Ukazatel myši"));
         removed = removed.or(tiles(
             ui,
@@ -86,6 +88,7 @@ impl Settings {
             &list,
             Kind::Pointer,
             &mut look.pointer_theme,
+            &in_use,
         ));
         let mut size = self.config.mouse.pointer_size as f32;
         let text = t("Size of the pointer", "Velikost ukazatele");
@@ -160,6 +163,7 @@ fn tiles(
     list: &[Pack],
     kind: Kind,
     chosen: &mut String,
+    in_use: &[String],
 ) -> Option<PathBuf> {
     let list: Vec<&Pack> = list.iter().filter(|pack| pack.kind == kind).collect();
     if list.is_empty() {
@@ -194,7 +198,11 @@ fn tiles(
             chosen.clone_from(&pack.id);
         }
         // The system's own ones can't be removed, and the one in use shouldn't.
-        if let Some(path) = pack.own.as_ref().filter(|_| !used) {
+        if let Some(path) = pack
+            .own
+            .as_ref()
+            .filter(|_| !used && !in_use.contains(&pack.id))
+        {
             let cross = Rect::new(tile.right() - 30.0, tile.y + 6.0, 24.0, 24.0);
             if ui.icon_button(("remove pack", &pack.id), cross, "close") {
                 removed = Some(path.clone());

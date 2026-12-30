@@ -14,7 +14,7 @@ use tiny_skia::{ColorU8, Pixmap};
 
 use crate::{
     config::data_home,
-    files::{file_name, move_to_trash, user_folder},
+    files::{file_name, move_to_trash, read_small, user_folder},
     icon_theme, icons, ini,
     lang::t,
     system::{output, run},
@@ -73,7 +73,8 @@ pub fn read() -> Vec<Pack> {
 
 /// One folder can have both.
 fn look_at(path: &Path, id: &str, own: Option<PathBuf>) -> Vec<Pack> {
-    let index = fs::read_to_string(path.join("index.theme")).unwrap_or_default();
+    let index = read_small(&path.join("index.theme")).unwrap_or_default();
+    let index = String::from_utf8_lossy(&index);
     let get = |key: &str| ini::get(&index, "Icon Theme", key);
     // These only pass on another one, or fill the gaps of others.
     if ["default", "hicolor", "locolor"].contains(&id) || get("Hidden") == Some("true") {
@@ -105,7 +106,7 @@ fn look_at(path: &Path, id: &str, own: Option<PathBuf>) -> Vec<Pack> {
         .filter_map(|names| {
             let file = names
                 .iter()
-                .find_map(|name| fs::read(pointers.join(name)).ok())?;
+                .find_map(|name| read_small(&pointers.join(name)).ok())?;
             pointer_picture(&file, SAMPLE)
         })
         .collect();
@@ -263,6 +264,14 @@ fn unpack(file: &Path, folder: &Path) -> Result<(), String> {
     }
 }
 
+/// Never empty, or the folder with all the packs would be meant.
+fn name_of(archive: &Path, otherwise: &str) -> String {
+    let name = file_name(archive);
+    let name = name.trim_start_matches('.').split('.').next();
+    let name = name.filter(|name| !name.is_empty());
+    name.unwrap_or(otherwise).into()
+}
+
 /// Finds packs in what was unpacked, and moves them to where they belong.
 fn sort_in(folder: &Path, data: &Path, file: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
@@ -274,7 +283,7 @@ fn sort_in(folder: &Path, data: &Path, file: &Path) -> io::Result<Vec<String>> {
         }
         // A pack that is right at the top is called like the archive.
         let name = match path == folder {
-            true => file_name(file).split('.').next().unwrap_or("pack").into(),
+            true => name_of(file, "pack"),
             false => file_name(path),
         };
         let place = data.join("icons").join(&name);
@@ -292,11 +301,7 @@ fn sort_in(folder: &Path, data: &Path, file: &Path) -> io::Result<Vec<String>> {
         Ok(())
     })?;
     if names.is_empty() && !fonts.is_empty() {
-        let name = file_name(file)
-            .split('.')
-            .next()
-            .unwrap_or("fonts")
-            .to_string();
+        let name = name_of(file, "fonts");
         let place = data.join("fonts").join(&name);
         fs::create_dir_all(&place)?;
         for font in &fonts {
@@ -339,6 +344,22 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("packs-{name}-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn names_of_archives_are_never_empty() {
+        let name = |file: &str| name_of(Path::new(file), "pack");
+        assert_eq!(name("/a/Nice.tar.gz"), "Nice");
+        assert_eq!(name("/a/.theme.zip"), "theme");
+        // Otherwise, the folder with all packs would go to the trash.
+        assert_eq!(name("/a/...zip"), "zip");
+        assert_eq!(name("/a/..."), "pack");
+    }
+
+    #[test]
+    fn pointers_that_never_end_are_refused() {
+        assert!(read_small(Path::new("/dev/zero")).is_err());
+        assert!(read_small(Path::new("/proc/self")).is_err());
     }
 
     #[test]
